@@ -1,0 +1,210 @@
+# Roadmap
+
+## Where things stand
+
+| Area | State |
+|------|-------|
+| BYOI installer (ISO9660, dual layer, SHA-256 check, boot-file extraction) | done |
+| Recompile of SCES-54206 | done: 6,516 functions, 0 errors |
+| IOP: all 8 modules load from the disc (989snd, SMPD, dbcman, ...) | done |
+| Disc streaming from the ISO (both DVD9 layers) | working |
+| VU1/GS rendering, GS interrupts | working: language select and main menu render |
+| SDL3 controllers (DualSense / DualShock 4 / 3, Xbox), rumble, lightbar | working in menus |
+| Rebindable keyboard | working in menus |
+| Presentation: 4:3 / stretch / integer, FSR 1 EASU + RCAS, fullscreen | working |
+| Language select → main menu → difficulty select | working |
+| Intro FMV after New Game | stream decodes; the game requests only one picture and doesn't move on to the level yet |
+| Menu rendering | mostly right: 3D title scene, logo and all text render. Open: a darker trapezoid panel behind the menu (may be intended), grainy cloth textures (likely missing mipmapping) |
+| Menu frame rate | slow (~4–5 VSyncs/s); VU1 interpretation dominates |
+
+## Bring-up log (2026-11-27)
+
+Fixes that got the game from "hangs at boot" to drawing its first screen.
+Runtime fixes are in `patches/ps2recomp/` (meant to go upstream); config fixes
+are in `config/gow2_sces54206.toml.in`.
+
+1. **Data mistaken for code.** The analyzer scanned `.data` (mapped executable
+   in this ELF) and found 10 "functions" made of float tables and VU
+   microcode. They are now in `skip`: 1,313 recompile errors became 0.
+2. **Bogus "self-modifying code" patches.** The analyzer turned 90 ordinary
+   `sw` stores into globals into no-ops. The 989snd sound/streaming library
+   never recorded its outstanding IOP requests, and loading waited forever. All
+   removed.
+3. **No boot arguments.** Retail crt0 gets `argv` from the kernel during
+   `SetupThread`; the runtime passed none. GoW2 picks `cdrom0:` or `host0:`
+   paths from `argv[0]`, so every IOP module path came out empty. The runtime
+   now writes `argv[0] = "cdrom0:\SCES_542.06;1"`.
+4. **DVD9 layer info.** Added `sceCdReadDvdDualInfo` (the game asks for the
+   layer break, 2080896 on this disc).
+5. **IOP file I/O.** ps2xIOP's `ioman` only had AddDrv/DelDrv. Added
+   open/close/read/lseek/getstat. `cdrom0:` paths now resolve against the
+   disc image's own ISO9660 tree (both layers) instead of the extracted-files
+   folder, whose sector numbers didn't match the image.
+6. **GS interrupts.** The scheduler never raised INTC cause 0, so the game
+   waited forever for GS FINISH after its first upload. Added a
+   level-triggered GS interrupt, and fixed the GS `IMR` reset value (0x7F00).
+7. **libpad2 pressure bytes.** `scePad2Read` now reports DualShock 2 button
+   pressures, which libpad2 games read for face buttons.
+8. **Runtime stacks and pools inside the game's heap.** The menu ignored ✕
+   even though input arrived. GoW2's own allocator manages all user RAM up
+   to its main stack (`0x1FF8000`), but the runtime carved its
+   interrupt/callback stacks downward from that same address and kept RPC,
+   TLS and boot-mode pools at `0x1F00000+`. Every GS/VSync handler wrote
+   stack frames over the top of the heap, which held the language menu's
+   ActionScript string pool, so `/:EnableButtons` became garbage and the ✕
+   handler's guard always failed. All runtime-owned guest memory now lives
+   in the EE kernel area (`0x14000-0x74000`), where the real kernel keeps
+   its own stacks.
+9. **VU1 JR/JALR used the stale VI value.** ps2recomp applied the
+   conditional-branch quirk (a branch right after a VI write sees the old
+   value) to JR/JALR too. PCSX2 doesn't, and GoW2 calls subroutines with
+   `IADDIU vi14, vi0, n ; JALR vi15, vi14`. Every 3D microprogram jumped back
+   to its own entry, spun until the 65,536-cycle budget, scribbled over VU
+   memory (including the resident dispatch records at ITOP+0x45), and the
+   GS received untransformed input data. That caused the "broken
+   perspective", the wedges and the missing letters.
+10. **VU1 EFU opcode map shifted.** ps2recomp decoded 0x77 as ERSQRT, 0x79
+    as ESIN, 0x7C as EATAN, 0x7D as EEXP, and treated 0x7E as reserved.
+    PCSX2's tables have ERSQRT 0x79, ESIN 0x7C, EATAN 0x7D, EEXP 0x7E, with
+    0x77 unassigned. The menu's microprogram halted on EEXP.
+11. **VIF V4-5 unpack** now expands RGBA5551 to 8 bits per channel
+    (`<<3`, alpha `<<7`) instead of storing raw 5-bit values.
+12. **FMV deadlock after New Game.** ps2recomp replaces libmpeg with an
+    FFmpeg-backed HLE stub that only took data through
+    `sceMpegDemuxPss[Ring]`. GoW2 feeds libmpeg through its Nodata callback
+    (`0x192950`), which DMAs the video elementary stream to the IPU on
+    channel 4. The stub stored that callback but never called it, so
+    `sceMpegGetPicture` waited forever. Now `GetPicture` drains everything
+    queued for the IPU into the decoder, calls the Nodata callback as a
+    nested guest call when it has no frames, and retries. The intro stream
+    now decodes (MPEG-2 sequence header, 8 frames buffered).
+13. **Scripted input** (`GOW2_AUTOPRESS`) holds each press for 6 game pad
+    reads instead of 0.25 s, so it works at low frame rates.
+
+How the menu works (useful for later UI work): pad state →
+`0x157868` accumulates pressed/released edges → `0x157570` matches the
+movie's button bindings → `0x1534F8` queues the action → `0x153590` →
+`0x1527A0`, a compact ActionScript interpreter (SWF action codes, 16-bit
+string-pool indices). The language screen's state machine is `0x25BBA8`
+(state word `0x2D88E8`). It waits for the script variable `Done` at
+`[0x2D7F74]+0x394`. `tools/debug/as.py` disassembles these scripts from a
+RAM dump.
+
+Debug switches (environment variables) built in for the next steps:
+`GOW2_TRACE` (thread/IOP/GS watchdog, live PC histogram), `GOW2_STACK`,
+`GOW2_REGS`, `GOW2_PEEK`, `GOW2_RAMDUMP` (32 MB guest RAM every 2 s),
+`GOW2_TRACE_FN` (+`GOW2_TRACE_PEEK`; also logs whenever a result changes)
+to wrap guest functions, `GOW2_SCREENSHOT` (frame dumps), `GOW2_AUTOPRESS`,
+`GOW2_INPUT_LOG`, plus runtime-side `PS2X_RPC_LOG` (`=all` adds every call
+with its send words), `PS2X_IOMAN_LOG`, `PS2X_CDVD_LOG` (`=all`),
+`PS2X_IRQ_LOG`, `PS2X_GUEST_MALLOC_LOG`, `GOW2_PROFILE` (sampling
+profiler), `PS2X_GS_THREADS=1` (serial GS rasterization), `PS2X_GS_ASYNC=0`
+(draw on the EE thread).
+
+Rendering/VU debugging (all write next to the executable):
+- `PS2X_GS_TRACE=<s>,<n>` logs every GS primitive (full state and
+  vertices), upload, CLUT load and TEXFLUSH to `gs_trace.txt`.
+  `tools/debug/gstrace.py` folds it into draw passes.
+- `PS2X_VU1_TRACE=<s>,<n>` logs VIF1 commands (UNPACK destinations, BASE,
+  OFFSET, ITOP) and dumps VU1 data memory at each MSCAL (`vu1_trace.txt`,
+  `vu1_data_NN.bin`, `vu1_code.bin`).
+- `PS2X_VU1_EXEC_TRACE=<s>,<runs>` logs every executed VU1 instruction pair
+  with VI1-15 (`vu1_exec.txt`).
+- `PS2X_VU1_RUNAWAY=1` saves the first VU1 run that exhausts its cycle
+  budget. `PS2X_VU1_BUDGET_LOG=1` reports budget hits.
+- `tools/debug/vudis.py` disassembles VU micro code (upper and lower).
+
+
+## Profiling (2026-11-27)
+
+`GOW2_PROFILE=<start>,<seconds>` samples every thread in-process and writes
+`profile.txt` next to the executable (self and inclusive time per function;
+keep `GoW2Recomp.pdb` beside the exe). At the main menu:
+
+- The EE game thread spends ~95% inside `sceDmaSend` → VIF1 →
+  `VU1Interpreter::run`. The GS raster threads are mostly idle.
+- The VU1 interpreter is cycle-accurate. Its pipeline bookkeeping
+  (`commitReadyPipelines`) scanned ~50 queue slots every emulated cycle and
+  was 37% of the game thread. It now skips the scan until something is due
+  (`m_nextCommitCycle`), which doubled menu speed (1.4 → 3 VSyncs/s). All
+  ps2recomp VU1 tests still pass.
+- What's left is spread out: commit/recompute ~27%, `normalizeOperand` 13%
+  (an out-of-line call; the dev build is RelWithDebInfo = `/Ob1`, so
+  Release will inline more), `calculatePairReadyCycle` 12%.
+- Interpreter micro-optimizations can give maybe another 1.5–2×. Full speed
+  (~50 fps, roughly 25× from here) needs VU1 microprogram recompilation
+  (translate each uploaded microprogram to native code, cached by hash),
+  the way the EE code already is.
+
+## Rendering (open items)
+
+Fixes 9–11 above made the menus render properly
+(`install/screenshots/main-menu.png`, `choose-difficulty.png`). Still open:
+- A darker trapezoid panel behind the menus. It may be intended; needs a
+  reference capture to judge.
+- Grainy, dotted cloth textures in the title scene, probably from missing
+  mipmapping in the CPU GS backend (check TEX1/MIPTBP handling).
+- Parallel rasterization differs from serial by about one pixel (ps2recomp
+  tests "row-band parallel rasterization" and "batched triangles" fail by
+  2 bytes on MSVC). Minor, but it should be byte-identical.
+
+## Milestone 1: boot to gameplay
+
+1. Reach gameplay: after difficulty select the game calls `sceMpegGetPicture`
+   only ~3 times, then goes back to its render loop without showing the movie
+   or loading the level. Check what it expects from the first picture (return
+   value, image layout, `sceMpegIsEnd`, movie audio clock via SMPD).
+2. Visual effects ("broken shaders"): post-processing passes show diagonal
+   hatching and stripes. GoW2 re-reads its framebuffer as textures in other
+   pixel formats for glow and depth of field. Trace those passes with
+   `PS2X_GS_TRACE` and check cross-format reads, the texture page cache
+   (`copyOnMiss`), DATE/FBA and 16-bit targets. Also the remaining items
+   above.
+3. Performance: VU1 microprogram recompiler (see Profiling).
+4. Ghidra function export, to replace the heuristic boundaries and resolve
+   the 2,304 control-flow warnings (mostly `jr` jump tables).
+5. Audio output (989snd runs on the IOP; check SPU2 output reaches the host).
+6. Per-game fixes go into `port/src/gow2_overrides.cpp`, keyed on ELF CRC
+   `a772900a`.
+7. Ultrawide (later, deliberately last among visual work): only the gameplay
+   camera gets wider; menus, HUD and cutscenes keep the original aspect.
+
+## Milestone 2: playable
+
+- VU1 microcode performance. GoW2 is VU1-heavy, and the runtime currently
+  interprets VU1. That is the main performance risk.
+- Audio (SPU2 via `989NOMID.IRX` / `LIBSD.IRX`), FMV (IPU/MPEG via FFmpeg).
+- Memory cards (`%APPDATA%\GoW2Recomp\memcards`).
+
+## Milestone 3: PC enhancements
+
+### Higher internal resolution (4K)
+The current GS backend is a CPU rasterizer that draws into a 640×512 PS2
+framebuffer, so it can't render above native resolution. Real 4K needs a
+**GPU GS renderer**: GS primitives become Vulkan/D3D12 (or OpenGL)
+draws into render targets scaled by `internal_resolution_scale`, the way
+PCSX2's hardware renderer works. That brings the usual upscaling problems
+(half-pixel offsets, post-processing that samples the framebuffer, depth
+effects), and each needs a GoW2-specific fix.
+`internal_resolution_scale` in the INI is reserved for this.
+
+### FSR
+FSR 1 already runs on the final image. Once the GPU renderer exists, FSR
+becomes the last step from internal resolution to window size. FSR 2/3
+temporal upscaling would need motion vectors the PS2 renderer never produced,
+so it is not planned.
+
+### Ultrawide / widescreen
+Needs game-side changes as well as presentation: widen the projection matrix
+FOV (or patch the camera aspect constant), widen the frustum culling so the
+edges don't pop, and fix HUD positions. These are code patches against
+the recompiled functions, applied through the game override module and
+toggled by `widescreen` in the INI. Presentation then uses `stretch`.
+
+### Higher FPS
+`fps_cap` only controls how often the host presents. The game simulates at
+the PS2's field rate (50 Hz PAL), so presenting faster shows repeated frames.
+Real high frame rates mean finding GoW2's frame-delta / vsync-count logic and
+making the simulation step variable (or interpolating), then raising the
+VSync tick rate the runtime gives the game. Expect physics, animation and
+cutscene timing bugs, all game-specific.

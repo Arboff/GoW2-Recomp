@@ -1,0 +1,2 @@
+# Keep patches byte-exact so they apply to ps2recomp regardless of core.autocrlf.
+*.patch -text

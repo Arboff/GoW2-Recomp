@@ -1,0 +1,49 @@
+# ---------------------------------------------------------------------------
+# NEVER commit game data. This project is "bring your own ISO".
+# ---------------------------------------------------------------------------
+*.iso
+*.ISO
+*.bin
+*.cue
+*.chd
+*.cso
+*.pak
+*.PAK
+*.irx
+*.IRX
+*.IMG
+*.TOC
+SCES_*
+SCUS_*
+SLES_*
+SLUS_*
+SCPS_*
+SLPM_*
+*.elf
+*.ELF
+
+# Per-user install output (extracted ELF/IRX, generated C++, memory cards)
+/game/
+/generated/
+/install/
+/mc0/
+/mc1/
+gow2recomp.ini
+
+# Build trees
+/build/
+/out/
+/.vs/
+/.vscode/
+CMakeUserPresets.json
+*.user
+
+# Python bytecode and local debug output
+__pycache__/
+*.pyc
+*.pdb
+profile.txt
+gs_trace.txt
+vu1_*.txt
+vu1_*.bin
+ramdump_*.bin

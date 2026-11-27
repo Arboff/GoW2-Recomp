@@ -1,0 +1,2481 @@
+diff --git a/ps2xIOP/src/emulator/imports/iop_cdvd.cpp b/ps2xIOP/src/emulator/imports/iop_cdvd.cpp
+index 8589e09..a1acd4b 100644
+--- a/ps2xIOP/src/emulator/imports/iop_cdvd.cpp
++++ b/ps2xIOP/src/emulator/imports/iop_cdvd.cpp
+@@ -7,9 +7,12 @@
+ #include "ps2x/iop/ps2_path.h"
+ 
+ #include <algorithm>
++#include <string_view>
+ #include <ctime>
+ #include <array>
+ #include <cctype>
++#include <cstdio>
++#include <cstdlib>
+ #include <cstring>
+ #include <filesystem>
+ #include <limits>
+@@ -198,6 +201,8 @@ namespace ps2x::iop::detail
+             lastReadTimeout = 0u;
+             interruptEventFlagId = 0;
+             virtualIsoBuilt = false;
++            imageIndex.clear();
++            imageIndexBuilt = false;
+             virtualIsoValid = false;
+             completionCallback.reset();
+             nodes.clear();
+@@ -589,6 +594,174 @@ namespace ps2x::iop::detail
+             return true;
+         }
+ 
++        // --- Index of a real disc image -------------------------------------
++        // With a disc image mounted, file lookups must use the image's own
++        // ISO9660 tree (and its sector numbers), not the extracted-file
++        // folder. DVD9 images carry a second volume descriptor for layer 1,
++        // whose directory LSNs are relative to the layer break.
++        struct ImageFile
++        {
++            uint32_t lsn = 0u;
++            uint32_t size = 0u;
++            bool directory = false;
++        };
++        std::unordered_map<std::string, ImageFile> imageIndex;
++        bool imageIndexBuilt = false;
++
++        bool readImageBytes(uint64_t offset, void *destination, size_t size)
++        {
++            const std::string imagePath = host.hostPath(HostPathKind::CdImage);
++            if (imagePath.empty())
++                return false;
++            if (imageHandle == 0u)
++                imageHandle = host.openHostFile(imagePath);
++            if (imageHandle == 0u)
++                return false;
++            size_t bytesRead = 0u;
++            return host.readHostFile(imageHandle, offset, destination, size, bytesRead) && bytesRead == size;
++        }
++
++        static bool isPrimaryVolumeDescriptor(const uint8_t *sector)
++        {
++            return sector[0] == 1u && std::memcmp(sector + 1, "CD001", 5) == 0;
++        }
++
++        static uint32_t readLe32(const uint8_t *p)
++        {
++            return static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << 8) |
++                   (static_cast<uint32_t>(p[2]) << 16) | (static_cast<uint32_t>(p[3]) << 24);
++        }
++
++        void indexImageDirectory(uint32_t base, uint32_t lsn, uint32_t size, const std::string &prefix, int depth)
++        {
++            if (depth > 16 || size == 0u || size > 16u * 1024u * 1024u)
++                return;
++            const size_t sectors = (static_cast<size_t>(size) + kSectorSize - 1u) / kSectorSize;
++            std::vector<uint8_t> data(sectors * kSectorSize);
++            if (!readImageBytes(static_cast<uint64_t>(base + lsn) * kSectorSize, data.data(), data.size()))
++                return;
++            size_t offset = 0u;
++            while (offset < size)
++            {
++                const uint8_t length = data[offset];
++                if (length == 0u)
++                {
++                    offset = (offset / kSectorSize + 1u) * kSectorSize;
++                    continue;
++                }
++                if (length < 34u || offset + length > data.size())
++                    break;
++                const uint8_t *record = data.data() + offset;
++                offset += length;
++                const uint8_t nameLength = record[32];
++                if (nameLength == 1u && (record[33] == 0u || record[33] == 1u))
++                    continue;
++                const std::string name = normalizedIsoComponent(
++                    std::string_view(reinterpret_cast<const char *>(record + 33), nameLength));
++                ImageFile file;
++                file.lsn = base + readLe32(record + 2);
++                file.size = readLe32(record + 10);
++                file.directory = (record[25] & 0x02u) != 0u;
++                const std::string key = prefix.empty() ? name : prefix + "/" + name;
++                imageIndex.emplace(key, file);
++                if (file.directory)
++                    indexImageDirectory(base, readLe32(record + 2), file.size, key, depth + 1);
++            }
++        }
++
++        bool buildImageIndex()
++        {
++            if (imageIndexBuilt)
++                return !imageIndex.empty();
++            imageIndexBuilt = true;
++
++            std::array<uint8_t, kSectorSize> pvd{};
++            if (!readImageBytes(16ull * kSectorSize, pvd.data(), pvd.size()) || !isPrimaryVolumeDescriptor(pvd.data()))
++                return false;
++            indexImageDirectory(0u, readLe32(pvd.data() + 158), readLe32(pvd.data() + 166), "", 0);
++
++            const uint32_t volumeSectors = readLe32(pvd.data() + 80);
++            std::array<uint8_t, kSectorSize> layer1{};
++            if (volumeSectors > 16u &&
++                readImageBytes(static_cast<uint64_t>(volumeSectors) * kSectorSize, layer1.data(), layer1.size()) &&
++                isPrimaryVolumeDescriptor(layer1.data()))
++            {
++                indexImageDirectory(volumeSectors - 16u, readLe32(layer1.data() + 158), readLe32(layer1.data() + 166), "", 0);
++            }
++            else if (volumeSectors > 0u &&
++                     readImageBytes(static_cast<uint64_t>(volumeSectors + 16u) * kSectorSize, layer1.data(), layer1.size()) &&
++                     isPrimaryVolumeDescriptor(layer1.data()))
++            {
++                indexImageDirectory(volumeSectors, readLe32(layer1.data() + 158), readLe32(layer1.data() + 166), "", 0);
++            }
++            return !imageIndex.empty();
++        }
++
++        const ImageFile *findImageFile(std::string_view guestPath)
++        {
++            if (!buildImageIndex())
++                return nullptr;
++            const ParsedPs2Path parsed = parsePs2Path(guestPath);
++            if (!parsed || parsed.device != Ps2PathDevice::Cdrom)
++                return nullptr;
++            std::string key;
++            size_t begin = 0u;
++            while (begin <= parsed.path.size())
++            {
++                const size_t end = parsed.path.find('/', begin);
++                const size_t length = (end == std::string::npos) ? parsed.path.size() - begin : end - begin;
++                const std::string_view component(parsed.path.data() + begin, length);
++                begin = (end == std::string::npos) ? parsed.path.size() + 1u : end + 1u;
++                if (component.empty() || component == ".")
++                    continue;
++                if (!key.empty())
++                    key.push_back('/');
++                key += normalizedIsoComponent(component);
++            }
++            const auto found = imageIndex.find(key);
++            return found == imageIndex.end() ? nullptr : &found->second;
++        }
++
++    public:
++        std::optional<IopCdvd::FileInfo> lookupFile(std::string_view guestPath)
++        {
++            if (const ImageFile *file = findImageFile(guestPath))
++                return IopCdvd::FileInfo{file->lsn, file->size, file->directory};
++            if (IsoNode *node = findVirtualIsoNode(guestPath))
++                return IopCdvd::FileInfo{node->lsn, node->size, node->directory};
++            return std::nullopt;
++        }
++
++        bool readFile(const IopCdvd::FileInfo &file, uint64_t offset, void *destination, size_t size)
++        {
++            if (size == 0u)
++                return true;
++            if (offset + size > file.size)
++                return false;
++            const uint64_t start = static_cast<uint64_t>(file.lsn) * kSectorSize + offset;
++            if (readImageBytes(start, destination, size))
++                return true;
++            if (!buildVirtualIso())
++                return false;
++            auto *out = static_cast<uint8_t *>(destination);
++            std::array<uint8_t, kSectorSize> sector{};
++            uint64_t position = start;
++            size_t remaining = size;
++            while (remaining > 0u)
++            {
++                const uint32_t lsn = static_cast<uint32_t>(position / kSectorSize);
++                const size_t within = static_cast<size_t>(position % kSectorSize);
++                const size_t chunk = std::min<size_t>(remaining, kSectorSize - within);
++                if (!readVirtualSector(lsn, sector.data()))
++                    return false;
++                std::memcpy(out, sector.data() + within, chunk);
++                out += chunk;
++                position += chunk;
++                remaining -= chunk;
++            }
++            return true;
++        }
++
+         IsoNode *findVirtualIsoNode(std::string_view guestPath)
+         {
+             if (!buildVirtualIso())
+@@ -631,6 +804,20 @@ namespace ps2x::iop::detail
+                 return false;
+ 
+             const std::string guestPath = memory.readString(nameAddress, 1024u);
++            if (const ImageFile *file = findImageFile(guestPath))
++            {
++                std::array<uint8_t, 32u> result{};
++                writeLe32(result.data(), file->lsn);
++                writeLe32(result.data() + 4u, file->size);
++                const ParsedPs2Path parsed = parsePs2Path(guestPath);
++                const std::string_view fullPath(parsed.path);
++                const size_t slash = fullPath.rfind('/');
++                const std::string leaf = normalizedIsoComponent(
++                    slash == std::string_view::npos ? fullPath : fullPath.substr(slash + 1u));
++                std::memcpy(result.data() + 8u, leaf.data(), std::min<size_t>(16u, leaf.size()));
++                result[24u] = file->directory ? 2u : 0u;
++                return memory.writeRam(resultAddress, result.data(), result.size());
++            }
+             IsoNode *node = findVirtualIsoNode(guestPath);
+             if (!node)
+                 return false;
+@@ -772,11 +959,35 @@ namespace ps2x::iop::detail
+ 
+     bool IopCdvd::dispatchImport(uint16_t ordinal, IopCpuState &cpu)
+     {
+-        return m_impl->dispatchImport(ordinal, cpu);
++        // PS2X_CDVD_LOG=1: trace cdvdman imports (ordinal, a0..a2, v0), capped per ordinal.
++        static const bool s_log = std::getenv("PS2X_CDVD_LOG") != nullptr;
++        const uint32_t a0 = cpu.gpr[4], a1 = cpu.gpr[5], a2 = cpu.gpr[6];
++        const bool handled = m_impl->dispatchImport(ordinal, cpu);
++        if (s_log)
++        {
++            static std::array<uint32_t, 128> s_counts{};
++            const size_t slot = ordinal < s_counts.size() ? ordinal : s_counts.size() - 1u;
++            const uint32_t n = ++s_counts[slot];
++            static const bool s_logAll = std::string_view(std::getenv("PS2X_CDVD_LOG")) == "all";
++            if (n <= 16u || (n & (n - 1u)) == 0u || s_logAll)
++                std::fprintf(stderr, "[cdvd] ord=%u a0=0x%x a1=0x%x a2=0x%x -> v0=0x%x handled=%d n=%u\n",
++                             ordinal, a0, a1, a2, cpu.gpr[2], handled ? 1 : 0, n);
++        }
++        return handled;
+     }
+ 
+     std::optional<IopCdvd::CompletionCallback> IopCdvd::takeCompletionCallback() noexcept
+     {
+         return m_impl->takeCompletionCallback();
+     }
++
++    std::optional<IopCdvd::FileInfo> IopCdvd::lookupFile(std::string_view guestPath)
++    {
++        return m_impl->lookupFile(guestPath);
++    }
++
++    bool IopCdvd::readFile(const FileInfo &file, uint64_t offset, void *destination, size_t size)
++    {
++        return m_impl->readFile(file, offset, destination, size);
++    }
+ }
+diff --git a/ps2xIOP/src/emulator/imports/iop_cdvd.h b/ps2xIOP/src/emulator/imports/iop_cdvd.h
+index 2ca6048..6ff1cff 100644
+--- a/ps2xIOP/src/emulator/imports/iop_cdvd.h
++++ b/ps2xIOP/src/emulator/imports/iop_cdvd.h
+@@ -3,6 +3,7 @@
+ #include <cstdint>
+ #include <memory>
+ #include <optional>
++#include <string_view>
+ 
+ namespace ps2x::iop
+ {
+@@ -36,6 +37,16 @@ namespace ps2x::iop::detail
+         [[nodiscard]] bool dispatchImport(uint16_t ordinal, IopCpuState &cpu);
+         [[nodiscard]] std::optional<CompletionCallback> takeCompletionCallback() noexcept;
+ 
++        // File-level access to the mounted disc for ioman's cdrom device.
++        struct FileInfo
++        {
++            uint32_t lsn = 0u;
++            uint64_t size = 0u;
++            bool directory = false;
++        };
++        [[nodiscard]] std::optional<FileInfo> lookupFile(std::string_view guestPath);
++        [[nodiscard]] bool readFile(const FileInfo &file, uint64_t offset, void *destination, size_t size);
++
+     private:
+         class Impl;
+         std::unique_ptr<Impl> m_impl;
+diff --git a/ps2xIOP/src/emulator/imports/iop_ioman.cpp b/ps2xIOP/src/emulator/imports/iop_ioman.cpp
+index 3eb4119..e0f24d9 100644
+--- a/ps2xIOP/src/emulator/imports/iop_ioman.cpp
++++ b/ps2xIOP/src/emulator/imports/iop_ioman.cpp
+@@ -1,35 +1,311 @@
+ #include "iop_ioman.h"
+ 
++#include "iop_cdvd.h"
+ #include "../core/iop_cpu.h"
+ #include "../core/iop_memory.h"
+ #include "../services/iop_rpc.h"
++#include "ps2x/iop/iop_host.h"
++#include "ps2x/iop/ps2_path.h"
+ 
+ #include <algorithm>
++#include <array>
++#include <cstring>
++#include <cstdlib>
++#include <iostream>
++#include <sstream>
+ 
+ namespace ps2x::iop::detail
+ {
+-    IopIoman::IopIoman(IopMemory &memory) noexcept
+-        : m_memory(memory)
++    namespace
++    {
++        // ioman export ordinals.
++        enum : uint16_t
++        {
++            kOpen = 4,
++            kClose = 5,
++            kRead = 6,
++            kWrite = 7,
++            kLseek = 8,
++            kIoctl = 9,
++            kRemove = 10,
++            kMkdir = 11,
++            kRmdir = 12,
++            kDopen = 13,
++            kDclose = 14,
++            kDread = 15,
++            kGetstat = 16,
++            kChstat = 17,
++            kFormat = 18,
++            kAddDrv = 20,
++            kDelDrv = 21,
++        };
++
++        constexpr int32_t kEnoent = -2;
++        constexpr int32_t kEbadf = -9;
++        constexpr int32_t kEnomem = -12;
++        constexpr int32_t kEinval = -22;
++        constexpr int32_t kEmfile = -24;
++        constexpr int32_t kErofs = -30;
++        constexpr int32_t kMaxOpenFiles = 32;
++        constexpr uint32_t kMaxReadChunk = 256u * 1024u;
++
++        constexpr uint32_t kModeRead = 0x1u;      // O_RDONLY bit in ioman flags
++        constexpr uint32_t kModeWrite = 0x2u;     // O_WRONLY
++        constexpr uint32_t kFioSoReg = 0x0010u;   // io_stat_t mode: regular file
++        constexpr uint32_t kFioSoDir = 0x0020u;   // directory
++        constexpr uint32_t kFioSoRead = 0x0004u;  // readable
++    }
++
++    IopIoman::IopIoman(IopMemory &memory, IopHost &host, IopCdvd &cdvd) noexcept
++        : m_memory(memory), m_host(host), m_cdvd(cdvd)
+     {
+     }
+ 
+     void IopIoman::reset()
+     {
++        for (auto &[fd, file] : m_files)
++        {
++            if (!file.cdrom && file.hostHandle != 0u)
++                m_host.closeHostFile(file.hostHandle);
++        }
++        m_files.clear();
+         m_devices.clear();
++        m_loggedOrdinals = 0u;
++    }
++
++    void IopIoman::logOnce(uint16_t ordinal, const std::string &detail)
++    {
++        if (ordinal < 64u && (m_loggedOrdinals & (1ull << ordinal)) != 0u)
++            return;
++        if (ordinal < 64u)
++            m_loggedOrdinals |= 1ull << ordinal;
++        m_host.log(LogLevel::Warning, "[ioman] " + detail);
++    }
++
++    int32_t IopIoman::open(const std::string &path, uint32_t flags)
++    {
++        if (static_cast<int32_t>(m_files.size()) >= kMaxOpenFiles)
++            return kEmfile;
++
++        OpenFile file;
++        file.path = path;
++        const ParsedPs2Path parsed = parsePs2Path(path);
++        if (parsed && parsed.device == Ps2PathDevice::Cdrom)
++        {
++            if ((flags & kModeWrite) != 0u)
++                return kErofs;
++            const auto info = m_cdvd.lookupFile(path);
++            if (!info || info->directory)
++                return kEnoent;
++            file.cdrom = true;
++            file.lsn = info->lsn;
++            file.size = info->size;
++        }
++        else
++        {
++            if ((flags & kModeWrite) != 0u)
++            {
++                logOnce(kOpen, "write access is not supported yet: " + path);
++                return kErofs;
++            }
++            const std::string translated = m_host.translateGuestPath(path);
++            const uint64_t handle = m_host.openHostFile(translated.empty() ? path : translated);
++            if (handle == 0u)
++                return kEnoent;
++            uint64_t size = 0u;
++            if (!m_host.hostFileSize(handle, size))
++            {
++                m_host.closeHostFile(handle);
++                return kEnoent;
++            }
++            file.hostHandle = handle;
++            file.size = size;
++        }
++
++        int32_t fd = 1;
++        while (m_files.contains(fd))
++            ++fd;
++        m_files.emplace(fd, std::move(file));
++        return fd;
++    }
++
++    int32_t IopIoman::close(int32_t fd)
++    {
++        const auto it = m_files.find(fd);
++        if (it == m_files.end())
++            return kEbadf;
++        if (!it->second.cdrom && it->second.hostHandle != 0u)
++            m_host.closeHostFile(it->second.hostHandle);
++        m_files.erase(it);
++        return 0;
++    }
++
++    int32_t IopIoman::read(int32_t fd, uint32_t buffer, uint32_t size)
++    {
++        const auto it = m_files.find(fd);
++        if (it == m_files.end())
++            return kEbadf;
++        OpenFile &file = it->second;
++        if (file.position >= file.size || size == 0u)
++            return 0;
++
++        const uint64_t wanted64 = std::min<uint64_t>(size, file.size - file.position);
++        if (!m_memory.ownsRamRange(buffer, static_cast<size_t>(wanted64)))
++            return kEinval;
++
++        std::vector<uint8_t> chunk;
++        uint64_t done = 0u;
++        while (done < wanted64)
++        {
++            const size_t n = static_cast<size_t>(std::min<uint64_t>(kMaxReadChunk, wanted64 - done));
++            chunk.resize(n);
++            bool ok = false;
++            if (file.cdrom)
++            {
++                ok = m_cdvd.readFile(IopCdvd::FileInfo{file.lsn, file.size, false}, file.position, chunk.data(), n);
++            }
++            else
++            {
++                size_t got = 0u;
++                ok = m_host.readHostFile(file.hostHandle, file.position, chunk.data(), n, got) && got == n;
++            }
++            if (!ok || !m_memory.writeRam(buffer + static_cast<uint32_t>(done), chunk.data(), n))
++                return done > 0u ? static_cast<int32_t>(done) : kEinval;
++            file.position += n;
++            done += n;
++        }
++        return static_cast<int32_t>(done);
++    }
++
++    int32_t IopIoman::lseek(int32_t fd, int32_t offset, int32_t whence)
++    {
++        const auto it = m_files.find(fd);
++        if (it == m_files.end())
++            return kEbadf;
++        OpenFile &file = it->second;
++        int64_t base = 0;
++        switch (whence)
++        {
++        case 0: base = 0; break;                                      // SEEK_SET
++        case 1: base = static_cast<int64_t>(file.position); break;    // SEEK_CUR
++        case 2: base = static_cast<int64_t>(file.size); break;        // SEEK_END
++        default: return kEinval;
++        }
++        const int64_t target = base + offset;
++        if (target < 0)
++            return kEinval;
++        file.position = static_cast<uint64_t>(target);
++        return static_cast<int32_t>(std::min<uint64_t>(file.position, 0x7FFFFFFFu));
++    }
++
++    int32_t IopIoman::getstat(const std::string &path, uint32_t statAddress)
++    {
++        // io_stat_t: mode, attr, size, ctime[8], atime[8], mtime[8], hisize, private[6]
++        std::array<uint8_t, 64u> stat{};
++        uint32_t mode = 0u;
++        uint64_t size = 0u;
++        const ParsedPs2Path parsed = parsePs2Path(path);
++        if (parsed && parsed.device == Ps2PathDevice::Cdrom)
++        {
++            const auto info = m_cdvd.lookupFile(path);
++            if (!info)
++                return kEnoent;
++            mode = (info->directory ? kFioSoDir : kFioSoReg) | kFioSoRead;
++            size = info->size;
++        }
++        else
++        {
++            const std::string translated = m_host.translateGuestPath(path);
++            const uint64_t handle = m_host.openHostFile(translated.empty() ? path : translated);
++            if (handle == 0u)
++                return kEnoent;
++            (void)m_host.hostFileSize(handle, size);
++            m_host.closeHostFile(handle);
++            mode = kFioSoReg | kFioSoRead;
++        }
++        const uint32_t sizeLow = static_cast<uint32_t>(size);
++        const uint32_t sizeHigh = static_cast<uint32_t>(size >> 32);
++        std::memcpy(stat.data() + 0u, &mode, 4u);
++        std::memcpy(stat.data() + 8u, &sizeLow, 4u);
++        std::memcpy(stat.data() + 36u, &sizeHigh, 4u);
++        return m_memory.writeRam(statAddress, stat.data(), stat.size()) ? 0 : kEinval;
+     }
+ 
+     bool IopIoman::dispatchImport(uint16_t ordinal, IopCpuState &cpu, IopGuestExecutor &executor)
+     {
+         constexpr size_t kMaxDevices = 16u;
+         const uint32_t a0 = cpu.gpr[4];
++        const uint32_t a1 = cpu.gpr[5];
++        const uint32_t a2 = cpu.gpr[6];
+         const auto setV0 = [&](uint32_t value)
+         {
+             cpu.gpr[2] = value;
+         };
++        const auto setResult = [&](int32_t value)
++        {
++            cpu.gpr[2] = static_cast<uint32_t>(value);
++        };
+ 
+         switch (ordinal)
+         {
+-        case 20: // AddDrv
++        case kOpen:
++        {
++            const std::string path = m_memory.readString(a0, 1024u);
++            const int32_t fd = open(path, a1);
++            static const bool s_log = std::getenv("PS2X_IOMAN_LOG") != nullptr;
++            if (s_log)
++                std::cerr << "[ioman] open('" << path << "', 0x" << std::hex << a1 << std::dec << ") = " << fd << std::endl;
++            setResult(fd);
++            return true;
++        }
++        case kClose:
++            setResult(close(static_cast<int32_t>(a0)));
++            return true;
++        case kRead:
++        {
++            const int32_t n = read(static_cast<int32_t>(a0), a1, a2);
++            static const bool s_log = std::getenv("PS2X_IOMAN_LOG") != nullptr;
++            static uint32_t s_reads = 0u;
++            if (s_log && (++s_reads <= 40u || (s_reads & (s_reads - 1u)) == 0u))
++                std::cerr << "[ioman] read(fd=" << a0 << ", 0x" << std::hex << a1 << ", 0x" << a2 << std::dec << ") = " << n
++                          << " #" << s_reads << std::endl;
++            setResult(n);
++            return true;
++        }
++        case kWrite:
++            logOnce(kWrite, "write() is not supported yet");
++            setResult(kErofs);
++            return true;
++        case kLseek:
++        {
++            const int32_t r = lseek(static_cast<int32_t>(a0), static_cast<int32_t>(a1), static_cast<int32_t>(a2));
++            static const bool s_log = std::getenv("PS2X_IOMAN_LOG") != nullptr;
++            static uint32_t s_seeks = 0u;
++            if (s_log && ++s_seeks <= 40u)
++                std::cerr << "[ioman] lseek(fd=" << a0 << ", " << static_cast<int32_t>(a1) << ", " << a2 << ") = " << r << std::endl;
++            setResult(r);
++            return true;
++        }
++        case kGetstat:
++            setResult(getstat(m_memory.readString(a0, 1024u), a1));
++            return true;
++        case kIoctl:
++        case kRemove:
++        case kMkdir:
++        case kRmdir:
++        case kDopen:
++        case kDclose:
++        case kDread:
++        case kChstat:
++        case kFormat:
++        {
++            std::ostringstream message;
++            message << "unsupported ioman export " << ordinal;
++            logOnce(ordinal, message.str());
++            setResult(kEnomem);
++            return true;
++        }
++        case kAddDrv:
+         {
+             if (a0 == 0u || m_devices.size() >= kMaxDevices)
+             {
+@@ -63,7 +339,7 @@ namespace ps2x::iop::detail
+             setV0(0u);
+             return true;
+         }
+-        case 21: // DelDrv
++        case kDelDrv:
+         {
+             const std::string name = m_memory.readString(a0, 64u);
+             const auto device = std::find_if(
+diff --git a/ps2xIOP/src/emulator/imports/iop_ioman.h b/ps2xIOP/src/emulator/imports/iop_ioman.h
+index 182f786..c362abd 100644
+--- a/ps2xIOP/src/emulator/imports/iop_ioman.h
++++ b/ps2xIOP/src/emulator/imports/iop_ioman.h
+@@ -1,19 +1,26 @@
+ #pragma once
+ 
+ #include <cstdint>
++#include <map>
+ #include <string>
+ #include <vector>
+ 
++namespace ps2x::iop
++{
++    class IopHost;
++}
++
+ namespace ps2x::iop::detail
+ {
++    class IopMemory;
++    class IopCdvd;
+     struct IopCpuState;
+     class IopGuestExecutor;
+-    class IopMemory;
+ 
+     class IopIoman
+     {
+     public:
+-        explicit IopIoman(IopMemory &memory) noexcept;
++        IopIoman(IopMemory &memory, IopHost &host, IopCdvd &cdvd) noexcept;
+ 
+         void reset();
+         [[nodiscard]] bool dispatchImport(uint16_t ordinal, IopCpuState &cpu, IopGuestExecutor &executor);
+@@ -26,7 +33,29 @@ namespace ps2x::iop::detail
+             std::string name;
+         };
+ 
++        // A file opened through the HLE cdrom/host devices.
++        struct OpenFile
++        {
++            bool cdrom = false;
++            uint32_t lsn = 0u;        // cdrom
++            uint64_t hostHandle = 0u; // host
++            uint64_t size = 0u;
++            uint64_t position = 0u;
++            std::string path;
++        };
++
++        int32_t open(const std::string &path, uint32_t flags);
++        int32_t close(int32_t fd);
++        int32_t read(int32_t fd, uint32_t buffer, uint32_t size);
++        int32_t lseek(int32_t fd, int32_t offset, int32_t whence);
++        int32_t getstat(const std::string &path, uint32_t statAddress);
++        void logOnce(uint16_t ordinal, const std::string &detail);
++
+         IopMemory &m_memory;
++        IopHost &m_host;
++        IopCdvd &m_cdvd;
+         std::vector<Device> m_devices;
++        std::map<int32_t, OpenFile> m_files;
++        uint64_t m_loggedOrdinals = 0u;
+     };
+ }
+diff --git a/ps2xIOP/src/emulator/iop_emulator.cpp b/ps2xIOP/src/emulator/iop_emulator.cpp
+index 0baa4ca..9397563 100644
+--- a/ps2xIOP/src/emulator/iop_emulator.cpp
++++ b/ps2xIOP/src/emulator/iop_emulator.cpp
+@@ -110,7 +110,7 @@ namespace ps2x::iop::detail
+               intrman(memory),
+               dmacman(memory),
+               timrman(),
+-              ioman(memory),
++              ioman(memory, host, cdvd),
+               cpuCore(memory),
+               imports(memory),
+               loadcore(memory, imports)
+diff --git a/ps2xRuntime/CMakeLists.txt b/ps2xRuntime/CMakeLists.txt
+index 1d95b1f..5eaf64e 100644
+--- a/ps2xRuntime/CMakeLists.txt
++++ b/ps2xRuntime/CMakeLists.txt
+@@ -396,6 +396,7 @@ add_library(ps2_runtime STATIC
+     src/lib/vu/ps2_vu1_upper.cpp
+     src/lib/vu/ps2_vu1_lower.cpp
+     src/lib/games_database.cpp
++    src/lib/ps2_host_hooks.cpp
+ )
+ 
+ if(PS2X_ENABLE_RUNTIME_LOGS)
+diff --git a/ps2xRuntime/include/ps2_call_list.h b/ps2xRuntime/include/ps2_call_list.h
+index 9ce2cf4..b3302d6 100644
+--- a/ps2xRuntime/include/ps2_call_list.h
++++ b/ps2xRuntime/include/ps2_call_list.h
+@@ -300,6 +300,7 @@
+     X(sceCdIntToPos)                          \
+     X(sceCdLayerSearchFile)                   \
+     X(sceCdMmode)                             \
++    X(sceCdReadDvdDualInfo)                   \
+     X(sceCdNcmdDiskReady)                     \
+     X(sceCdPause)                             \
+     X(sceCdPosToInt)                          \
+diff --git a/ps2xRuntime/include/ps2_host_hooks.h b/ps2xRuntime/include/ps2_host_hooks.h
+new file mode 100644
+index 0000000..33d092e
+--- /dev/null
++++ b/ps2xRuntime/include/ps2_host_hooks.h
+@@ -0,0 +1,56 @@
++// Host integration hooks.
++//
++// Lets a game port replace host-side behaviour (input devices, rumble, window
++// setup and frame presentation) without forking the runtime. Every hook is
++// optional; when unset, the runtime keeps its built-in raylib behaviour.
++#pragma once
++
++#include <cstddef>
++#include <cstdint>
++
++#include "raylib.h"
++
++#include <atomic>
++
++struct R5900Context;
++
++namespace ps2x::host
++{
++    struct PadHooks
++    {
++        // Fill a 32-byte libpad status block (same layout PSPadBackend::readState
++        // produces). Return false to fall back to the built-in input.
++        bool (*readPad)(int port, int slot, uint8_t *data, size_t size, void *user) = nullptr;
++        // DualShock 2 actuators: small motor is on/off, large motor is 0..255.
++        void (*setRumble)(int port, uint8_t smallMotor, uint8_t largeMotor, void *user) = nullptr;
++        void *user = nullptr;
++    };
++
++    struct VideoHooks
++    {
++        int windowWidth = 0;   // 0 = runtime default
++        int windowHeight = 0;
++        unsigned int windowFlags = 0; // raylib ConfigFlags, OR-ed with FLAG_WINDOW_RESIZABLE
++        int targetFps = -1;    // -1 = runtime default (60), 0 = uncapped
++
++        // Called once on the main thread right after the window exists.
++        void (*onWindowCreated)(void *user) = nullptr;
++        // Draws the PS2 frame (srcWidth x srcHeight region of `frame`) into the
++        // current raylib frame. Return false to use the built-in letterbox blit.
++        bool (*present)(const Texture2D &frame, float srcWidth, float srcHeight, void *user) = nullptr;
++        // Called on the main thread before the window closes.
++        void (*onShutdown)(void *user) = nullptr;
++        void *user = nullptr;
++    };
++
++    void setPadHooks(const PadHooks &hooks);
++    const PadHooks &padHooks();
++
++    void setVideoHooks(const VideoHooks &hooks);
++    const VideoHooks &videoHooks();
++
++    // Context of the EE thread currently dispatched by the scheduler. Recompiled
++    // code updates ctx->pc as it runs, so sampling this from another thread is a
++    // cheap profiler/hang locator. Racy by design: diagnostics only.
++    std::atomic<const R5900Context *> &liveEeContext();
++}
+diff --git a/ps2xRuntime/include/ps2_runtime.h b/ps2xRuntime/include/ps2_runtime.h
+index 06d1dc1..eec9d2d 100644
+--- a/ps2xRuntime/include/ps2_runtime.h
++++ b/ps2xRuntime/include/ps2_runtime.h
+@@ -384,6 +384,10 @@ public:
+     uint32_t guestHeapBase() const;
+     uint32_t guestHeapEnd() const;
+     uint32_t guestHeapLimit() const;
++    // Interrupt handlers and async callbacks run on stacks carved from the EE
++    // kernel area, as on hardware, never from user RAM the game may own.
++    static constexpr uint32_t kAsyncCallbackStackAreaFloor = 0x00030000u;
++    static constexpr uint32_t kAsyncCallbackStackAreaTop = 0x00074000u;
+     uint32_t reserveAsyncCallbackStack(uint32_t size, uint32_t alignment = 16u);
+     // Keeps async callback stacks out of [base, end), e.g. a main-thread stack placed at the top of RAM.
+     void excludeAsyncCallbackStackRange(uint32_t base, uint32_t end);
+@@ -516,8 +520,8 @@ private:
+     uint32_t m_guestHeapLimit = PS2_RAM_SIZE;
+     uint32_t m_guestHeapSuggestedBase = 0x00100000u;
+     bool m_guestHeapConfigured = false;
+-    uint32_t m_asyncCallbackStackFloor = 0x01F00000u;
+-    uint32_t m_asyncCallbackStackTop = PS2_RAM_SIZE;
++    uint32_t m_asyncCallbackStackFloor = kAsyncCallbackStackAreaFloor;
++    uint32_t m_asyncCallbackStackTop = kAsyncCallbackStackAreaTop;
+ 
+     std::atomic<uint32_t> m_missingFunctionPolicy{static_cast<uint32_t>(MissingFunctionPolicy::ContinueToTarget)};
+     std::atomic<uint32_t> m_missingFunctionReports{0};
+diff --git a/ps2xRuntime/include/runtime/ps2_ipu.h b/ps2xRuntime/include/runtime/ps2_ipu.h
+index bfa385c..bae1c76 100644
+--- a/ps2xRuntime/include/runtime/ps2_ipu.h
++++ b/ps2xRuntime/include/runtime/ps2_ipu.h
+@@ -40,6 +40,10 @@ public:
+     void inputAvailable();
+     // Queues bytes as if already transferred by DMA; used where no live channel exists, such as tests.
+     void feedDmaInput(const uint8_t *data, size_t size);
++    // HLE libmpeg (sceMpegGetPicture stub): take every byte queued for the IPU - unread FIFO bytes,
++    // buffered DMA input and the rest of the live toIPU transfer - in stream order. Only valid while
++    // no IPU command is running, which holds when libmpeg itself is replaced by the stub.
++    size_t drainInputForHle(std::vector<uint8_t> &out);
+     size_t takeOutput(uint8_t *destination, size_t maxBytes);
+     // Decoded data becomes visible after a hardware-like latency; games re-arm fromIPU expecting the IPU to lag.
+     size_t outputBytes() const noexcept { return std::min(m_output.size(), m_releasedBytes); }
+diff --git a/ps2xRuntime/include/runtime/ps2_vu1.h b/ps2xRuntime/include/runtime/ps2_vu1.h
+index 67c8184..e1719e1 100644
+--- a/ps2xRuntime/include/runtime/ps2_vu1.h
++++ b/ps2xRuntime/include/runtime/ps2_vu1.h
+@@ -224,6 +224,9 @@ private:
+     std::array<uint64_t, 16> m_viLatestWrite{};
+     std::array<uint64_t, 4> m_accLatestWrite{};
+ 
++    static constexpr uint64_t kNoPendingCommit = ~0ull;
++    uint64_t m_nextCommitCycle = kNoPendingCommit; // earliest readyCycle of any valid pipeline entry
++    DecodedInstructionPair m_uncachedDecodedPair{};
+     uint64_t m_cycle = 0;
+     uint64_t m_nextWriteSequence = 0;
+     uint64_t m_efuResourceReady = 0;
+@@ -250,7 +253,7 @@ private:
+     static void addVfWrite(InstructionUsage &usage, uint8_t reg, uint8_t lanes);
+     static uint8_t vfReadLanes(const InstructionUsage &usage, uint8_t reg);
+     DecodedInstructionPair decodeInstructionPair(const uint8_t *vuCode, uint32_t pc) const;
+-    DecodedInstructionPair getDecodedInstructionPairForPc(const uint8_t *vuCode, uint32_t codeSize, PS2Memory *memory, uint32_t pc);
++    const DecodedInstructionPair &getDecodedInstructionPairForPc(const uint8_t *vuCode, uint32_t codeSize, PS2Memory *memory, uint32_t pc);
+     void rebuildDecodedCodeCache(const uint8_t *vuCode, uint32_t codeSize, const PS2Memory *memory, uint64_t generation);
+ 
+     void execUpper(uint32_t instr);
+@@ -277,6 +280,8 @@ private:
+     void startXgkick(uint32_t qwordAddress);
+ 
+     void resetScheduler();
++    void notePending(uint64_t readyCycle);
++    void recomputeNextCommitCycle();
+     void commitReadyPipelines();
+     void advanceOneCycle();
+     void advanceTo(uint64_t targetCycle);
+diff --git a/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp b/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp
+index 2ded06e..014ecc3 100644
+--- a/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp
++++ b/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp
+@@ -1,3 +1,4 @@
++#include "ps2_host_hooks.h"
+ #include "runtime/ee_scheduler.h"
+ 
+ #include "ps2_log.h"
+@@ -229,6 +230,7 @@ void EeScheduler::run()
+         }
+ 
+         publishDebugContext(context);
++        ps2x::host::liveEeContext().store(&context, std::memory_order_relaxed);
+ 
+         if (context.pc == 0u)
+         {
+@@ -1284,10 +1286,19 @@ void EeScheduler::dispatchIrq(bool dmac, uint32_t cause)
+ {
+     assertExecutor();
+     const uint32_t mask = dmac ? m_enabledDmacMask : m_enabledIntcMask;
++    static const bool s_irqLog = std::getenv("PS2X_IRQ_LOG") != nullptr;
+     if (cause < 32u && (mask & (1u << cause)) == 0u)
+     {
++        if (s_irqLog && !dmac && cause == 0u)
++            std::fprintf(stderr, "[irq] intc cause 0 masked (mask=0x%x)\n", mask);
+         return;
+     }
++    if (s_irqLog && !dmac && cause == 0u)
++    {
++        for (const auto &[hid, h] : m_intcHandlers)
++            std::fprintf(stderr, "[irq] intc handler id=%d cause=%u enabled=%d fn=0x%x has=%d\n", hid, h.cause,
++                         h.enabled ? 1 : 0, h.handler, m_runtime.hasFunction(h.handler) ? 1 : 0);
++    }
+     const auto &handlers = dmac ? m_dmacHandlers : m_intcHandlers;
+     std::vector<EeIrqHandler> matching;
+     for (const auto &[id, handler] : handlers)
+@@ -1893,6 +1904,32 @@ void EeScheduler::processDueDeadlines()
+     }
+ }
+ 
++namespace
++{
++    // GS interrupt (INTC cause 0). The GS raises its line while an event bit in
++    // CSR (SIGNAL, FINISH, HSINT, VSINT, EDWINT = bits 0..4) is set and the
++    // matching IMR mask bit (bits 8..12) is clear; handlers acknowledge by
++    // writing the event bit back to CSR. Level-triggered: while an unmasked
++    // event stays pending the handler is invoked again at the next poll.
++
++    void pollGsInterrupt(EeScheduler &scheduler, PS2Runtime &runtime)
++    {
++        auto &gs = runtime.memory().gs();
++        const uint32_t events = static_cast<uint32_t>(gs.csr.load(std::memory_order_acquire)) & 0x1Fu;
++        const uint32_t masked = static_cast<uint32_t>(gs.imr >> 8) & 0x1Fu;
++        const uint32_t pending = events & ~masked;
++        const uint32_t fresh = pending;
++        if (fresh != 0u)
++        {
++            static const bool s_log = std::getenv("PS2X_IRQ_LOG") != nullptr;
++            if (s_log)
++                std::fprintf(stderr, "[gsirq] csr=0x%x imr=0x%llx pending=0x%x fresh=0x%x\n",
++                             events, static_cast<unsigned long long>(gs.imr), pending, fresh);
++            scheduler.dispatchIrq(false, 0u);
++        }
++    }
++}
++
+ void EeScheduler::processEvent(const EeEvent &event)
+ {
+     switch (event.type)
+@@ -1935,14 +1972,17 @@ void EeScheduler::processEvent(const EeEvent &event)
+             queueInvocation(std::move(invocation));
+         }
+         dispatchIrq(false, 2u);
++        pollGsInterrupt(*this, m_runtime);
+         break;
+     case EeEventType::ExternalWake:
+         completeExternalWait(event.id, event.value, KE_OK);
+         break;
+     case EeEventType::VBlankEnd:
+         dispatchIrq(false, 3u);
++        pollGsInterrupt(*this, m_runtime);
+         break;
+     case EeEventType::Dmac:
++        pollGsInterrupt(*this, m_runtime);
+         break;
+     case EeEventType::Alarm:
+     {
+diff --git a/ps2xRuntime/src/lib/Kernel/Stubs/CD.cpp b/ps2xRuntime/src/lib/Kernel/Stubs/CD.cpp
+index f6f3e41..847cc18 100644
+--- a/ps2xRuntime/src/lib/Kernel/Stubs/CD.cpp
++++ b/ps2xRuntime/src/lib/Kernel/Stubs/CD.cpp
+@@ -437,6 +437,54 @@ namespace ps2_stubs
+         setReturnS32(ctx, 1);
+     }
+ 
++    // int sceCdReadDvdDualInfo(int *on_dual, unsigned int *layer1_start)
++    // DVD9 dumps are linear: layer 1 carries its own primary volume descriptor
++    // 16 sectors after the layer break, and the layer-0 PVD's volume size points
++    // at (or 16 sectors before) it. Games use layer1_start to translate their
++    // layer-relative offsets.
++    void sceCdReadDvdDualInfo(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
++    {
++        (void)runtime;
++        int32_t onDual = 0;
++        uint32_t layer1Start = 0;
++
++        auto isPvd = [](const uint8_t *sector)
++        { return sector[0] == 1 && std::memcmp(sector + 1, "CD001", 5) == 0; };
++
++        std::array<uint8_t, kCdSectorSize> sector{};
++        if (readCdSectors(16, 1, sector.data(), sector.size()) && isPvd(sector.data()))
++        {
++            const uint32_t volumeSectors = static_cast<uint32_t>(sector[80]) |
++                                           (static_cast<uint32_t>(sector[81]) << 8) |
++                                           (static_cast<uint32_t>(sector[82]) << 16) |
++                                           (static_cast<uint32_t>(sector[83]) << 24);
++            uint64_t imageSectors = 0;
++            if (volumeSectors > 16 && tryGetCdImageTotalSectors(imageSectors) &&
++                static_cast<uint64_t>(volumeSectors) + 16 < imageSectors)
++            {
++                std::array<uint8_t, kCdSectorSize> layer1{};
++                if (readCdSectors(volumeSectors, 1, layer1.data(), layer1.size()) && isPvd(layer1.data()))
++                {
++                    onDual = 1;
++                    layer1Start = volumeSectors - 16;
++                }
++                else if (readCdSectors(volumeSectors + 16, 1, layer1.data(), layer1.size()) && isPvd(layer1.data()))
++                {
++                    onDual = 1;
++                    layer1Start = volumeSectors;
++                }
++            }
++        }
++
++        if (uint8_t *dualPtr = getMemPtr(rdram, getRegU32(ctx, 4)))
++            std::memcpy(dualPtr, &onDual, sizeof(onDual));
++        if (uint8_t *startPtr = getMemPtr(rdram, getRegU32(ctx, 5)))
++            std::memcpy(startPtr, &layer1Start, sizeof(layer1Start));
++
++        RUNTIME_LOG("[sceCdReadDvdDualInfo] dual=" << onDual << " layer1_start=" << layer1Start << std::endl);
++        setReturnS32(ctx, 1);
++    }
++
+     void sceCdNcmdDiskReady(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+     {
+         setReturnS32(ctx, 2);
+diff --git a/ps2xRuntime/src/lib/Kernel/Stubs/CD.h b/ps2xRuntime/src/lib/Kernel/Stubs/CD.h
+index 25cd85d..ecfb45f 100644
+--- a/ps2xRuntime/src/lib/Kernel/Stubs/CD.h
++++ b/ps2xRuntime/src/lib/Kernel/Stubs/CD.h
+@@ -59,6 +59,7 @@ namespace ps2_stubs
+     void sceCdIntToPos(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime);
+     void sceCdLayerSearchFile(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime);
+     void sceCdMmode(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime);
++    void sceCdReadDvdDualInfo(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime);
+     void sceCdNcmdDiskReady(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime);
+     void sceCdPause(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime);
+     void sceCdPosToInt(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime);
+diff --git a/ps2xRuntime/src/lib/Kernel/Stubs/MPEG.cpp b/ps2xRuntime/src/lib/Kernel/Stubs/MPEG.cpp
+index 44eaef4..c8a8dfc 100644
+--- a/ps2xRuntime/src/lib/Kernel/Stubs/MPEG.cpp
++++ b/ps2xRuntime/src/lib/Kernel/Stubs/MPEG.cpp
+@@ -546,6 +546,11 @@ namespace ps2_stubs
+ 
+         std::mutex g_mpeg_stub_mutex;
+         constexpr uint32_t kMpegPictureWaitType = 1u;
++        // sceMpegCbType: Error 0, Nodata 1, StopDMA 2, RestartDMA 3, Background 4, TimeStamp 5, Str 6.
++        constexpr uint32_t kMpegCbNodata = 1u;
++        // Scratch sceMpegCbData for the Nodata callback, in the EE kernel area (free page below the
++        // runtime pools at 0x14000), so it never lands in RAM the game's allocator owns.
++        constexpr uint32_t kMpegNodataCbDataAddr = 0x00013F00u;
+         MpegStubState g_mpeg_stub_state;
+ 
+         // TODO this resolution should follow runtime resolution
+@@ -2292,11 +2297,85 @@ namespace ps2_stubs
+         {
+             std::unique_lock<std::mutex> lock(g_mpeg_stub_mutex);
+             MpegPlaybackState &playback = getPlaybackState(mpegAddr);
++
++            // Games that feed libmpeg through its Nodata callback (God of War II) DMA the video
++            // elementary stream straight to the IPU (channel 4). With libmpeg replaced by this stub no
++            // IPU command consumes it, so take everything queued for the IPU and decode it here.
++            static const bool s_mpegLog = std::getenv("PS2X_MPEG_LOG") != nullptr;
++            static uint32_t s_mpegLogCount = 0;
++            size_t drained = 0u;
++            if (playback.decodedFrames.empty() && !playback.streamEnded && !playback.decoderFailed)
++            {
++                std::vector<uint8_t> ipuInput;
++                drained = runtime->memory().ipu().drainInputForHle(ipuInput);
++                if (drained > 0u)
++                    feedElementaryStream(playback, ipuInput.data(), ipuInput.size());
++                if (s_mpegLog && drained > 0u && s_mpegLogCount < 64u)
++                {
++                    ++s_mpegLogCount;
++                    std::fprintf(stderr, "[MPEG] GetPicture drained %zu IPU bytes (first %02x %02x %02x %02x) -> frames=%zu waitSeq=%d failed=%d\n",
++                                 drained, ipuInput[0], drained > 1 ? ipuInput[1] : 0, drained > 2 ? ipuInput[2] : 0,
++                                 drained > 3 ? ipuInput[3] : 0, playback.decodedFrames.size(),
++                                 playback.waitingForVideoSequenceHeader ? 1 : 0, playback.decoderFailed ? 1 : 0);
++                }
++            }
++            if (s_mpegLog && s_mpegLogCount < 400u)
++            {
++                ++s_mpegLogCount;
++                std::fprintf(stderr, "[MPEG] GetPicture mpeg=0x%x frames=%zu sawInput=%d ended=%d failed=%d eof=%d served=%u\n", mpegAddr,
++                             playback.decodedFrames.size(), playback.sawInput ? 1 : 0, playback.streamEnded ? 1 : 0,
++                             playback.decoderFailed ? 1 : 0, g_mpeg_stub_state.currentCdStreamEofSeen ? 1 : 0, playback.picturesServed);
++            }
++
+             if (playback.decodedFrames.empty() &&
+                 !g_mpeg_stub_state.currentCdStreamEofSeen &&
+                 !playback.streamEnded &&
+                 !playback.decoderFailed)
+             {
++                // libmpeg asks the game for more data through the Nodata callback before it waits;
++                // run it as a nested guest call on this thread, then retry.
++                const MpegRegisteredCallback *nodata = nullptr;
++                if (auto it = g_mpeg_stub_state.callbacksByMpeg.find(mpegAddr); it != g_mpeg_stub_state.callbacksByMpeg.end())
++                {
++                    for (const MpegRegisteredCallback &callback : it->second)
++                    {
++                        if (!callback.stream && callback.type == kMpegCbNodata && callback.func != 0u)
++                        {
++                            nodata = &callback;
++                            break;
++                        }
++                    }
++                }
++                if (nodata && runtime->hasFunction(nodata->func))
++                {
++                    // sceMpegCbData lives in the EE kernel area, never in game-owned RAM.
++                    mpegGuestWrite32(rdram, kMpegNodataCbDataAddr, kMpegCbNodata);
++                    GuestInvocation invocation{};
++                    invocation.kind = GuestInvocationKind::HleCall;
++                    invocation.context = *ctx;
++                    invocation.context.pc = nodata->func;
++                    SET_GPR_U32(&invocation.context, 4, mpegAddr);
++                    SET_GPR_U32(&invocation.context, 5, kMpegNodataCbDataAddr);
++                    SET_GPR_U32(&invocation.context, 6, nodata->data);
++                    SET_GPR_U32(&invocation.context, 29, 0u);
++                    SET_GPR_U32(&invocation.context, 31, 0u);
++                    invocation.onComplete = [rdram, runtime](const R5900Context &completed, R5900Context &parent)
++                    {
++                        static uint32_t s_nodataLog = 0;
++                        if (std::getenv("PS2X_MPEG_LOG") && s_nodataLog++ < 64u)
++                            std::fprintf(stderr, "[MPEG] Nodata callback returned %d\n", static_cast<int32_t>(getRegU32(&completed, 2)));
++                        if (static_cast<int32_t>(getRegU32(&completed, 2)) == 0)
++                        {
++                            // The game declined to supply data: libmpeg reports an error.
++                            setReturnS32(&parent, -1);
++                            return;
++                        }
++                        sceMpegGetPicture(rdram, &parent, runtime);
++                    };
++                    lock.unlock();
++                    runtime->eeScheduler().invokeCurrent(std::move(invocation));
++                }
++
+                 if (g_mpeg_stub_state.getPictureWaitTraceCount < 32u)
+                 {
+                     PS2_IF_AGRESSIVE_LOGS({
+diff --git a/ps2xRuntime/src/lib/Kernel/Stubs/Pad.cpp b/ps2xRuntime/src/lib/Kernel/Stubs/Pad.cpp
+index b9551a3..42dba9c 100644
+--- a/ps2xRuntime/src/lib/Kernel/Stubs/Pad.cpp
++++ b/ps2xRuntime/src/lib/Kernel/Stubs/Pad.cpp
+@@ -1,5 +1,6 @@
+ #include "Common.h"
+ #include "Pad.h"
++#include "ps2_host_hooks.h"
+ 
+ namespace ps2_stubs
+ {
+@@ -712,8 +713,17 @@ namespace ps2_stubs
+ 
+     void scePadSetActDirect(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+     {
+-        (void)rdram;
+         (void)runtime;
++        // scePadSetActDirect(port, slot, data[6]): with the standard SetActAlign
++        // {0, 1, 0xFF...}, data[0] drives the small motor and data[1] the large one.
++        const int port = static_cast<int>(getRegU32(ctx, 4));
++        if (const auto &hooks = ps2x::host::padHooks(); hooks.setRumble)
++        {
++            if (const uint8_t *act = getConstMemPtr(rdram, getRegU32(ctx, 6)))
++            {
++                hooks.setRumble(port, act[0] ? 0xFFu : 0u, act[1], hooks.user);
++            }
++        }
+         setReturnS32(ctx, 1);
+     }
+ 
+@@ -945,6 +955,22 @@ namespace ps2_stubs
+         }
+         ps2TraceGuestRangeWrite(rdram, dataAddr, kPad2ReadSize, "scePad2Read", ctx);
+         std::memcpy(data, status + 2, kPad2ReadSize);
++        // A DualShock 2 behind dbcman always reports its 12 pressure bytes to
++        // libpad2 (there is no separate pressure-mode handshake as in libpad),
++        // and games read face buttons through them. Derive them from the
++        // digital state: right, left, up, down, triangle, circle, cross,
++        // square, L1, R1, L2, R2.
++        {
++            const uint16_t pressed = static_cast<uint16_t>(~(data[0] | (data[1] << 8)));
++            constexpr uint16_t kPressureOrder[12] = {
++                kPadBtnRight, kPadBtnLeft, kPadBtnUp, kPadBtnDown,
++                kPadBtnTriangle, kPadBtnCircle, kPadBtnCross, kPadBtnSquare,
++                kPadBtnL1, kPadBtnR1, kPadBtnL2, kPadBtnR2};
++            for (int i = 0; i < 12; ++i)
++            {
++                data[6 + i] = (pressed & kPressureOrder[i]) ? 0xFFu : 0x00u;
++            }
++        }
+         setReturnS32(ctx, kPad2ReadSize);
+     }
+ 
+diff --git a/ps2xRuntime/src/lib/Kernel/Syscalls/Helpers/State.h b/ps2xRuntime/src/lib/Kernel/Syscalls/Helpers/State.h
+index d6b7549..39b5f1f 100644
+--- a/ps2xRuntime/src/lib/Kernel/Syscalls/Helpers/State.h
++++ b/ps2xRuntime/src/lib/Kernel/Syscalls/Helpers/State.h
+@@ -242,21 +242,28 @@ inline std::filesystem::path g_host_cwd;
+ inline std::filesystem::path g_cdrom_cwd;
+ inline std::string g_ps2_cwd_device = "host0";
+ 
++// Runtime-owned guest structures live in the EE kernel area (physical
++// 0x00000-0x7FFFF), which retail games never allocate from. Games such as
++// God of War II run their own allocator over all of user RAM up to the main
++// stack, so anything placed at 0x01F00000+ gets overwritten (or overwrites
++// game data). Layout: syscall table mirror at 0x11F80, these pools at
++// 0x14000-0x30000, interrupt/callback stacks at 0x30000-0x74000 (see
++// ps2_runtime.h). 0x74000+ is left alone: libkernel patches land there.
+ static constexpr uint32_t kRpcPacketSize = 64;
+-static constexpr uint32_t kRpcPacketPoolBase = 0x01F00000;
+-static constexpr uint32_t kRpcPacketPoolBytes = 0x00010000;
++static constexpr uint32_t kRpcPacketPoolBase = 0x00020000;
++static constexpr uint32_t kRpcPacketPoolBytes = 0x00008000;
+ static constexpr uint32_t kRpcPacketPoolCount = kRpcPacketPoolBytes / kRpcPacketSize;
+-static constexpr uint32_t kRpcServerPoolBase = 0x01F10000;
+-static constexpr uint32_t kRpcServerPoolBytes = 0x00010000;
++static constexpr uint32_t kRpcServerPoolBase = 0x00028000;
++static constexpr uint32_t kRpcServerPoolBytes = 0x00008000;
+ static constexpr uint32_t kRpcServerStride = 0x80;
+ static constexpr uint32_t kRpcServerPoolCount = kRpcServerPoolBytes / kRpcServerStride;
+ 
+-static constexpr uint32_t kTlsPoolBase = 0x01F20000;
+-static constexpr uint32_t kTlsPoolBytes = 0x00010000;
++static constexpr uint32_t kTlsPoolBase = 0x00018000;
++static constexpr uint32_t kTlsPoolBytes = 0x00008000;
+ static constexpr uint32_t kTlsBlockSize = 0x100;
+ static constexpr uint32_t kTlsPoolCount = kTlsPoolBytes / kTlsBlockSize;
+ 
+-static constexpr uint32_t kBootModePoolBase = 0x01F30000;
++static constexpr uint32_t kBootModePoolBase = 0x00014000;
+ static constexpr uint32_t kBootModePoolBytes = 0x00001000;
+ 
+ static constexpr uint32_t kSifRpcModeNowait = 0x01;
+diff --git a/ps2xRuntime/src/lib/Kernel/Syscalls/RPC.cpp b/ps2xRuntime/src/lib/Kernel/Syscalls/RPC.cpp
+index 07fcd29..da1d789 100644
+--- a/ps2xRuntime/src/lib/Kernel/Syscalls/RPC.cpp
++++ b/ps2xRuntime/src/lib/Kernel/Syscalls/RPC.cpp
+@@ -1,4 +1,6 @@
+ #include "Common.h"
++#include <map>
++#include <string_view>
+ #include "RPC.h"
+ #include "../../ps2_iop_transport.h"
+ 
+@@ -195,6 +197,7 @@ namespace ps2_syscalls
+         const std::string modulePath = readGuestCStringBounded(rdram, pathAddr, kMaxSifModulePathBytes);
+         if (modulePath.empty())
+         {
++            std::cerr << "[SifLoadModule] empty path at 0x" << std::hex << pathAddr << std::dec << std::endl;
+             setReturnS32(ctx, -1);
+             return;
+         }
+@@ -203,6 +206,8 @@ namespace ps2_syscalls
+         constexpr uint32_t kMaxIopModuleArguments = 64u * 1024u;
+         if (!copyGuestBytesBounded(rdram, argumentAddr, argumentSize, kMaxIopModuleArguments, arguments))
+         {
++            std::cerr << "[SifLoadModule] bad arguments for '" << modulePath << "' addr=0x" << std::hex << argumentAddr
++                      << " size=0x" << argumentSize << std::dec << std::endl;
+             setReturnS32(ctx, -1);
+             return;
+         }
+@@ -216,6 +221,8 @@ namespace ps2_syscalls
+         const auto loaded = runtime->loadIopModule(modulePath, arguments.empty() ? nullptr : arguments.data(), static_cast<uint32_t>(arguments.size()));
+         if (!loaded.handled || loaded.moduleId <= 0)
+         {
++            std::cerr << "[SifLoadModule] failed: '" << modulePath << "' handled=" << loaded.handled
++                      << " id=" << loaded.moduleId << std::endl;
+             setReturnS32(ctx, -1);
+             return;
+         }
+@@ -638,6 +645,33 @@ namespace ps2_syscalls
+                 fillRpcDebugPreview(rdram, sendBuf, sendSize, event.sendPreview, event.sendPreviewSize);
+                 fillRpcDebugPreview(rdram, receiveBuffer, receiveSize, event.recvPreview, event.recvPreviewSize);
+                 event.result = 0;
++                // PS2X_RPC_LOG=1: print the first calls per (sid, function), for bring-up.
++                static const bool s_rpcLog = std::getenv("PS2X_RPC_LOG") != nullptr;
++                if (s_rpcLog)
++                {
++                    static std::map<uint64_t, uint32_t> s_rpcLogCounts;
++                    uint32_t &count = s_rpcLogCounts[(static_cast<uint64_t>(sid) << 32) | rpcNum];
++                    static const bool s_rpcLogAll = std::string_view(std::getenv("PS2X_RPC_LOG")) == "all";
++                    if (++count <= 12u || (count & (count - 1u)) == 0u || s_rpcLogAll)
++                    {
++                        if (s_rpcLogAll && sendBuf != 0u && sendSize >= 4u)
++                        {
++                            std::cerr << "[rpc] send:";
++                            for (uint32_t off = 0; off + 4u <= sendSize && off < 64u; off += 4u)
++                            {
++                                uint32_t word = 0;
++                                if (const uint8_t *src = getConstMemPtr(rdram, sendBuf + off))
++                                    std::memcpy(&word, src, 4);
++                                std::cerr << ' ' << std::hex << word << std::dec;
++                            }
++                            std::cerr << std::endl;
++                        }
++                        std::cerr << "[rpc] sid=0x" << std::hex << sid << " fn=0x" << rpcNum << " mode=" << mode
++                                  << " send=" << std::dec << sendSize << " recv=" << receiveSize
++                                  << " hle=" << (iopResult.handled ? 1 : 0) << " dispatched=" << (serverDispatched ? 1 : 0)
++                                  << " unhandled=" << (!handled ? 1 : 0) << " endFunc=0x" << std::hex << endFunction << " endParam=0x" << endParameter << std::dec << " cbDone=" << (callbackCompleted ? 1 : 0) << " n=" << count << std::endl;
++                    }
++                }
+ #if PS2X_ENABLE_IOP_RPC_TRACE
+                 if ((event.flags & kSifRpcDebugFlagUnhandled) != 0u)
+                 {
+diff --git a/ps2xRuntime/src/lib/Kernel/Syscalls/System.cpp b/ps2xRuntime/src/lib/Kernel/Syscalls/System.cpp
+index 401e53e..ad89e42 100644
+--- a/ps2xRuntime/src/lib/Kernel/Syscalls/System.cpp
++++ b/ps2xRuntime/src/lib/Kernel/Syscalls/System.cpp
+@@ -470,8 +470,52 @@ namespace ps2_syscalls
+ 
+     // 0x3C SetupThread
+     // args: $a0 = gp, $a1 = stack, $a2 = stack_size, $a3 = args, $t0 = root_func
++    namespace
++    {
++        // The kernel fills crt0's argument block during SetupThread:
++        //   struct { int argc; char *argv[16]; char payload[256]; }
++        // Retail crt0 then calls main(argc, argv). A disc boot passes the
++        // SYSTEM.CNF path as argv[0], and games test it to pick the boot
++        // device (cdrom0: vs host0:).
++        void writeBootArguments(uint8_t *rdram, uint32_t argsAddr)
++        {
++            constexpr uint32_t kMaxArgv = 16u;
++            constexpr uint32_t kPayloadSize = 256u;
++            const uint32_t payloadAddr = argsAddr + 4u + kMaxArgv * 4u;
++
++            std::string elfName = PS2Runtime::getIoPaths().elfPath.filename().string();
++            std::transform(elfName.begin(), elfName.end(), elfName.begin(),
++                           [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
++            if (elfName.empty())
++                return;
++            const std::string bootPath = "cdrom0:\\" + elfName + ";1";
++            if (bootPath.size() + 1u > kPayloadSize)
++                return;
++
++            uint8_t *block = getMemPtr(rdram, argsAddr);
++            uint8_t *payload = getMemPtr(rdram, payloadAddr);
++            if (!block || !payload || !getMemPtr(rdram, payloadAddr + kPayloadSize - 1u))
++                return;
++
++            const uint32_t argc = 1u;
++            std::memcpy(block, &argc, sizeof(argc));
++            std::memcpy(block + 4u, &payloadAddr, sizeof(payloadAddr));
++            for (uint32_t i = 1; i < kMaxArgv; ++i)
++            {
++                const uint32_t zero = 0u;
++                std::memcpy(block + 4u + i * 4u, &zero, sizeof(zero));
++            }
++            std::memcpy(payload, bootPath.c_str(), bootPath.size() + 1u);
++            RUNTIME_LOG("[SetupThread] argv[0]=" << bootPath << std::endl);
++        }
++    }
++
+     void SetupThread(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+     {
++        if (const uint32_t argsAddr = getRegU32(ctx, 7); argsAddr != 0u)
++        {
++            writeBootArguments(rdram, argsAddr);
++        }
+         const uint32_t gp = getRegU32(ctx, 4);
+         const uint32_t stack = getRegU32(ctx, 5);
+         const int32_t stackSizeSigned = static_cast<int32_t>(getRegU32(ctx, 6));
+diff --git a/ps2xRuntime/src/lib/gs/gs_cpu_backend.cpp b/ps2xRuntime/src/lib/gs/gs_cpu_backend.cpp
+index 010bda4..275c343 100644
+--- a/ps2xRuntime/src/lib/gs/gs_cpu_backend.cpp
++++ b/ps2xRuntime/src/lib/gs/gs_cpu_backend.cpp
+@@ -25,10 +25,97 @@
+ #include <iostream>
+ #include <stdexcept>
+ 
++#if defined(_MSC_VER) && !defined(__clang__)
++#define PS2X_ALWAYS_INLINE __forceinline
++#else
++#define PS2X_ALWAYS_INLINE __attribute__((always_inline)) inline
++#endif
++
+ using namespace GSInternal;
+ 
+ namespace
+ {
++    // PS2X_GS_TRACE=<seconds>[,<count>]: from <seconds> after the first GS command, write the next
++    // <count> (default 4000) GS commands - every primitive with its full state and vertices, plus
++    // uploads, CLUT loads and TEXFLUSH - to gs_trace.txt, in submission order. For debugging rendering.
++    FILE *gsTraceFile()
++    {
++        struct Trace
++        {
++            FILE *file = nullptr;
++            double startSeconds = 0.0;
++            uint32_t remaining = 0;
++            bool enabled = false;
++            std::chrono::steady_clock::time_point origin = std::chrono::steady_clock::now();
++        };
++        static Trace trace = []()
++        {
++            Trace t;
++            if (const char *value = std::getenv("PS2X_GS_TRACE"))
++            {
++                t.enabled = true;
++                t.startSeconds = std::atof(value);
++                t.remaining = 4000u;
++                if (const char *comma = std::strchr(value, ','))
++                    t.remaining = static_cast<uint32_t>(std::max(1, std::atoi(comma + 1)));
++            }
++            return t;
++        }();
++        if (!trace.enabled)
++            return nullptr;
++        if (trace.remaining == 0u)
++        {
++            if (trace.file)
++            {
++                std::fclose(trace.file); // the call after the last traced command closes the file
++                trace.file = nullptr;
++                std::fprintf(stderr, "[gs] trace written to gs_trace.txt\n");
++            }
++            return nullptr;
++        }
++        const double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - trace.origin).count();
++        if (elapsed < trace.startSeconds)
++            return nullptr;
++        if (!trace.file)
++            trace.file = std::fopen("gs_trace.txt", "w");
++        if (!trace.file)
++            return nullptr;
++        --trace.remaining;
++        return trace.file;
++    }
++
++    void gsTracePrimitive(const GSPrimitiveBatch &batch)
++    {
++        FILE *f = gsTraceFile();
++        if (!f)
++            return;
++        const GSDrawState &s = batch.state;
++        const GSContext &c = s.context;
++        std::fprintf(f,
++                     "PRIM t=%u iip=%d tme=%d fge=%d abe=%d fst=%d ctxt=%d | fb=%u/%u/0x%x msk=%08x z=%u/0x%x zm=%d"
++                     " | tex=%u/%u/0x%x tw=%u th=%u tcc=%u tfx=%u cbp=%u cpsm=0x%x csa=%u clamp=%llx tex1=%llx lin=%d"
++                     " | ofs=%u,%u sc=%u,%u-%u,%u test=%llx alpha=%llx pabe=%d fba=%llx texa=?\n",
++                     static_cast<unsigned>(s.prim.type), s.prim.iip, s.prim.tme, s.prim.fge, s.prim.abe, s.prim.fst, s.prim.ctxt,
++                     c.frame.fbp, c.frame.fbw, c.frame.psm, c.frame.fbmsk, c.zbuf.zbp, c.zbuf.psm, c.zbuf.zmask ? 1 : 0,
++                     c.tex0.tbp0, c.tex0.tbw, c.tex0.psm, c.tex0.tw, c.tex0.th, c.tex0.tcc, c.tex0.tfx, c.tex0.cbp, c.tex0.cpsm,
++                     c.tex0.csa, static_cast<unsigned long long>(c.clamp), static_cast<unsigned long long>(c.tex1),
++                     s.linearFilter ? 1 : 0, c.xyoffset.ofx >> 4, c.xyoffset.ofy >> 4, c.scissor.x0, c.scissor.y0,
++                     c.scissor.x1, c.scissor.y1, static_cast<unsigned long long>(c.test), static_cast<unsigned long long>(c.alpha),
++                     s.pabe ? 1 : 0, static_cast<unsigned long long>(c.fba));
++        for (uint32_t i = 0; i < batch.vertexCount && i < batch.vertices.size(); ++i)
++        {
++            const GSVertex &v = batch.vertices[i];
++            std::fprintf(f, "  v%u xy=%.2f,%.2f z=%.0f rgba=%u,%u,%u,%u stq=%g,%g,%g uv=%u,%u\n", i, v.x, v.y, v.z, v.r, v.g,
++                         v.b, v.a, v.s, v.t, v.q, v.u, v.v);
++        }
++    }
++
++    void gsTraceLine(const char *text)
++    {
++        if (FILE *f = gsTraceFile())
++            std::fputs(text, f);
++    }
++
+     // PS2X_GS_STATS=1 prints where GS time goes every 5 s. Rasterizer bands add their counters once per
+     // pass, so leaving this compiled in costs a predictable branch per primitive.
+     bool gsStatsEnabled()
+@@ -346,7 +433,7 @@ namespace
+         }
+     }
+ 
+-    __attribute__((always_inline)) inline bool passesAlphaTest(uint64_t testReg, uint8_t alpha)
++    PS2X_ALWAYS_INLINE bool passesAlphaTest(uint64_t testReg, uint8_t alpha)
+     {
+         if ((testReg & 0x1u) == 0u)
+             return true;
+@@ -395,7 +482,7 @@ namespace
+     };
+ 
+     // Runs for every pixel; as a call it showed up on its own in raster profiles.
+-    __attribute__((always_inline)) inline PixelWriteMask classifyAlphaTest(uint64_t testReg, uint8_t alpha, uint8_t framePsm)
++    PS2X_ALWAYS_INLINE PixelWriteMask classifyAlphaTest(uint64_t testReg, uint8_t alpha, uint8_t framePsm)
+     {
+         const bool pass = passesAlphaTest(testReg, alpha);
+         if (pass)
+@@ -1716,6 +1803,7 @@ void GSCpuBackend::Reset()
+ 
+ void GSCpuBackend::Submit(const GSPrimitiveBatch &batch)
+ {
++    gsTracePrimitive(batch);
+     if (!m_async)
+     {
+         SubmitNow(batch);
+@@ -1731,6 +1819,8 @@ void GSCpuBackend::Submit(const GSPrimitiveBatch &batch)
+ 
+ void GSCpuBackend::LoadClut(const GSTex0Reg &tex0, const GSTexClutReg &texclut)
+ {
++    if (FILE *f = gsTraceFile())
++        std::fprintf(f, "CLUT cbp=%u cpsm=0x%x csm=%u csa=%u cld=%u psm=0x%x\n", tex0.cbp, tex0.cpsm, tex0.csm, tex0.csa, tex0.cld, tex0.psm);
+     if (!m_async)
+     {
+         LoadClutNow(tex0, texclut);
+@@ -1745,6 +1835,11 @@ void GSCpuBackend::LoadClut(const GSTex0Reg &tex0, const GSTexClutReg &texclut)
+ 
+ void GSCpuBackend::BeginTransfer(const GSTransferCommand &transfer)
+ {
++    if (FILE *f = gsTraceFile())
++        std::fprintf(f, "XFER dir=%u dbp=%u dbw=%u dpsm=0x%x sbp=%u sbw=%u spsm=0x%x ss=%u,%u ds=%u,%u rr=%u,%u\n", transfer.direction,
++                     transfer.bitbltbuf.dbp, transfer.bitbltbuf.dbw, transfer.bitbltbuf.dpsm, transfer.bitbltbuf.sbp, transfer.bitbltbuf.sbw,
++                     transfer.bitbltbuf.spsm, transfer.trxpos.ssax, transfer.trxpos.ssay, transfer.trxpos.dsax, transfer.trxpos.dsay,
++                     transfer.trxreg.rrw, transfer.trxreg.rrh);
+     if (!m_async)
+     {
+         BeginTransferNow(transfer);
+@@ -1781,6 +1876,7 @@ void GSCpuBackend::Flush()
+ 
+ void GSCpuBackend::TextureFlush()
+ {
++    gsTraceLine("TEXFLUSH\n");
+     if (!m_async)
+     {
+         TextureFlushNow();
+@@ -2315,7 +2411,7 @@ namespace
+     // Calls write(frameTag, depthTag) with the target formats as compile-time constants for the
+     // combinations 3D scenes draw with, and as GSCpuBackend::kAnyTarget otherwise.
+     template <typename Write>
+-    __attribute__((always_inline)) inline void dispatchTargetFormats(uint32_t fpsm, uint32_t zpsm, Write &&write)
++    PS2X_ALWAYS_INLINE void dispatchTargetFormats(uint32_t fpsm, uint32_t zpsm, Write &&write)
+     {
+         constexpr uint32_t kAny = 0xFFu;
+         auto withDepth = [&](auto frameTag)
+@@ -2444,7 +2540,7 @@ namespace
+ }
+ 
+ // Runs for most pixels of a tracked batch; as a call it cost about 5% of their raster time.
+-__attribute__((always_inline)) inline void GSCpuBackend::RecordUndo(const PixelPipeline &pipe, const uint8_t *pixel, int x, int y)
++PS2X_ALWAYS_INLINE void GSCpuBackend::RecordUndo(const PixelPipeline &pipe, const uint8_t *pixel, int x, int y)
+ {
+     // Only RGB24/Z24 targets write tracked pages, so the whole word is the pixel's.
+     const uint32_t offset = static_cast<uint32_t>(pixel - m_vram);
+@@ -2459,13 +2555,13 @@ __attribute__((always_inline)) inline void GSCpuBackend::RecordUndo(const PixelP
+     pipe.undo->push_back(entry);
+ }
+ 
+-__attribute__((always_inline)) inline bool GSCpuBackend::WritePixel(const PixelPipeline &pipe, int x, int y, int z, uint8_t r, uint8_t g, uint8_t b, uint8_t a, uint8_t fog)
++PS2X_ALWAYS_INLINE bool GSCpuBackend::WritePixel(const PixelPipeline &pipe, int x, int y, int z, uint8_t r, uint8_t g, uint8_t b, uint8_t a, uint8_t fog)
+ {
+     return WritePixelFor<kAnyTarget, kAnyTarget>(pipe, x, y, z, r, g, b, a, fog);
+ }
+ 
+ template <uint32_t FramePsm, uint32_t DepthPsm>
+-__attribute__((always_inline)) inline bool GSCpuBackend::WritePixelFor(const PixelPipeline &pipe, int x, int y, int z, uint8_t r, uint8_t g, uint8_t b, uint8_t a, uint8_t fog)
++PS2X_ALWAYS_INLINE bool GSCpuBackend::WritePixelFor(const PixelPipeline &pipe, int x, int y, int z, uint8_t r, uint8_t g, uint8_t b, uint8_t a, uint8_t fog)
+ {
+     // With the formats fixed, the format switches below fold away and addressing inlines.
+     constexpr bool knownFrame = FramePsm != kAnyTarget;
+@@ -3096,12 +3192,12 @@ GSCpuBackend::TextureAxis GSCpuBackend::PrepareTextureAxis(float coordinate, int
+     return axis;
+ }
+ 
+-__attribute__((always_inline)) inline uint32_t GSCpuBackend::SampleTexel(const TextureSampler &sampler, int u, int v)
++PS2X_ALWAYS_INLINE uint32_t GSCpuBackend::SampleTexel(const TextureSampler &sampler, int u, int v)
+ {
+     return ConvertTexel(sampler, sampler.fetch(*sampler.cache, m_vram, sampler.tbp0, sampler.tbw, static_cast<u32>(u), static_cast<u32>(v)));
+ }
+ 
+-__attribute__((always_inline)) inline uint32_t GSCpuBackend::ConvertTexel(const TextureSampler &sampler, uint32_t out)
++PS2X_ALWAYS_INLINE uint32_t GSCpuBackend::ConvertTexel(const TextureSampler &sampler, uint32_t out)
+ {
+     if (sampler.clut)
+         return sampler.clut[static_cast<u8>(out)];
+diff --git a/ps2xRuntime/src/lib/gs/ps2_gs_memory.cpp b/ps2xRuntime/src/lib/gs/ps2_gs_memory.cpp
+index ec69e25..c11e71d 100644
+--- a/ps2xRuntime/src/lib/gs/ps2_gs_memory.cpp
++++ b/ps2xRuntime/src/lib/gs/ps2_gs_memory.cpp
+@@ -255,10 +255,16 @@ namespace GSMem
+         }
+     }
+ 
++#if defined(_MSC_VER) && !defined(__clang__)
++#define PS2X_FLATTEN [[msvc::flatten]]
++#else
++#define PS2X_FLATTEN __attribute__((flatten))
++#endif
++
+     namespace
+     {
+         template <PixelStorageMode psm, const auto& table>
+-        __attribute__((flatten)) u32 FetchTexel(TexturePageCache& cache, const u8* data, u32 bp, u32 bw, u32 x, u32 y)
++        PS2X_FLATTEN u32 FetchTexel(TexturePageCache& cache, const u8* data, u32 bp, u32 bw, u32 x, u32 y)
+         {
+             return PixelStorageTraits<psm>::Read(table, data, bp, bw, x, y, &cache);
+         }
+@@ -279,7 +285,7 @@ namespace GSMem
+         }
+ 
+         template <PixelStorageMode psm, const auto& table>
+-        __attribute__((flatten)) void FetchQuad(TexturePageCache& cache, const u8* data, u32 bp, u32 bw, u32 u0, u32 u1, u32 v0, u32 v1, u32* out)
++        PS2X_FLATTEN void FetchQuad(TexturePageCache& cache, const u8* data, u32 bp, u32 bw, u32 u0, u32 u1, u32 v0, u32 v1, u32* out)
+         {
+             using Traits = PixelStorageTraits<psm>;
+             constexpr Extent2D extent = Traits::PageExtent();
+diff --git a/ps2xRuntime/src/lib/ps2_host_hooks.cpp b/ps2xRuntime/src/lib/ps2_host_hooks.cpp
+new file mode 100644
+index 0000000..aaa3e33
+--- /dev/null
++++ b/ps2xRuntime/src/lib/ps2_host_hooks.cpp
+@@ -0,0 +1,24 @@
++#include "ps2_host_hooks.h"
++
++namespace ps2x::host
++{
++    namespace
++    {
++        PadHooks g_padHooks{};
++        VideoHooks g_videoHooks{};
++    }
++
++    // Hooks are installed once from main() before the runtime starts, so plain
++    // globals are enough; the game thread only reads them.
++    void setPadHooks(const PadHooks &hooks) { g_padHooks = hooks; }
++    const PadHooks &padHooks() { return g_padHooks; }
++
++    void setVideoHooks(const VideoHooks &hooks) { g_videoHooks = hooks; }
++
++    std::atomic<const R5900Context *> &liveEeContext()
++    {
++        static std::atomic<const R5900Context *> context{nullptr};
++        return context;
++    }
++    const VideoHooks &videoHooks() { return g_videoHooks; }
++}
+diff --git a/ps2xRuntime/src/lib/ps2_ipu.cpp b/ps2xRuntime/src/lib/ps2_ipu.cpp
+index 238edd3..692e3c7 100644
+--- a/ps2xRuntime/src/lib/ps2_ipu.cpp
++++ b/ps2xRuntime/src/lib/ps2_ipu.cpp
+@@ -394,6 +394,33 @@ void Ps2Ipu::feedDmaInput(const uint8_t *data, size_t size)
+     inputAvailable();
+ }
+ 
++size_t Ps2Ipu::drainInputForHle(std::vector<uint8_t> &out)
++{
++    const size_t before = out.size();
++    if (m_pending || m_busy)
++        return 0u;
++    const size_t consumedBytes = std::min<size_t>(m_bitPos / 8u, m_fifo.size());
++    out.insert(out.end(), m_fifo.begin() + static_cast<std::ptrdiff_t>(consumedBytes), m_fifo.end());
++    m_fifo.clear();
++    m_bitPos = 0u;
++    if (m_dmaCursor < m_dmaInput.size())
++        out.insert(out.end(), m_dmaInput.begin() + static_cast<std::ptrdiff_t>(m_dmaCursor), m_dmaInput.end());
++    m_dmaInput.clear();
++    m_dmaCursor = 0u;
++    if (m_inputSource)
++    {
++        uint8_t buffer[64u * 16u];
++        for (;;)
++        {
++            const size_t got = m_inputSource(buffer, 64u);
++            if (got == 0u)
++                break;
++            out.insert(out.end(), buffer, buffer + got * 16u);
++        }
++    }
++    return out.size() - before;
++}
++
+ void Ps2Ipu::setInputSource(InputSource source)
+ {
+     m_inputSource = std::move(source);
+diff --git a/ps2xRuntime/src/lib/ps2_memory.cpp b/ps2xRuntime/src/lib/ps2_memory.cpp
+index 95f0c19..7fd78f4 100644
+--- a/ps2xRuntime/src/lib/ps2_memory.cpp
++++ b/ps2xRuntime/src/lib/ps2_memory.cpp
+@@ -361,6 +361,7 @@ bool PS2Memory::initialize(size_t ramSize)
+ 
+         // Initialize GS registers
+         memset(&gs_regs, 0, sizeof(gs_regs));
++        gs_regs.imr = 0x7F00u; // GS reset value: every interrupt source masked
+         // memset zero-fills std::atomic<uint64_t>::csr's bytes, which is not itself
+         // a guaranteed-valid atomic store; make the zero-initialization explicit.
+         gs_regs.csr.store(0);
+diff --git a/ps2xRuntime/src/lib/ps2_pad.cpp b/ps2xRuntime/src/lib/ps2_pad.cpp
+index 8590f14..657db23 100644
+--- a/ps2xRuntime/src/lib/ps2_pad.cpp
++++ b/ps2xRuntime/src/lib/ps2_pad.cpp
+@@ -1,5 +1,6 @@
+ #include "runtime/ps2_pad.h"
+ #include "ps2_host_backend.h"
++#include "ps2_host_hooks.h"
+ #include <cstring>
+ 
+ namespace
+@@ -25,11 +26,17 @@ namespace
+     constexpr uint16_t PAD_L2 = 0x0100u;
+ }
+ 
+-bool PSPadBackend::readState(int /*port*/, int /*slot*/, uint8_t *data, size_t size)
++bool PSPadBackend::readState(int port, int slot, uint8_t *data, size_t size)
+ {
+     if (!data || size < 32)
+         return false;
+ 
++    if (const auto &hooks = ps2x::host::padHooks(); hooks.readPad)
++    {
++        if (hooks.readPad(port, slot, data, size, hooks.user))
++            return true;
++    }
++
+     std::memset(data, 0, 32);
+     data[0] = 0x01;
+     data[1] = kPadAnalogMarker;
+diff --git a/ps2xRuntime/src/lib/ps2_runtime.cpp b/ps2xRuntime/src/lib/ps2_runtime.cpp
+index e60e0ba..07176dd 100644
+--- a/ps2xRuntime/src/lib/ps2_runtime.cpp
++++ b/ps2xRuntime/src/lib/ps2_runtime.cpp
+@@ -1,4 +1,5 @@
+ #include "ps2_runtime.h"
++#include "ps2_host_hooks.h"
+ #include "ps2_log.h"
+ #include "ps2_stubs.h"
+ #include "ps2_syscalls.h"
+@@ -582,8 +583,8 @@ PS2Runtime::PS2Runtime()
+     m_guestHeapLimit = std::min(kGuestHeapHardLimit, PS2_RAM_SIZE);
+     m_guestHeapSuggestedBase = kGuestHeapDefaultBase;
+     m_guestHeapConfigured = false;
+-    m_asyncCallbackStackFloor = std::min(kGuestHeapHardLimit, PS2_RAM_SIZE);
+-    m_asyncCallbackStackTop = PS2_RAM_SIZE;
++    m_asyncCallbackStackFloor = kAsyncCallbackStackAreaFloor;
++    m_asyncCallbackStackTop = kAsyncCallbackStackAreaTop;
+ }
+ 
+ void PS2Runtime::setDebugUiCallbacks(DebugUiCallback initCallback,
+@@ -815,12 +816,22 @@ bool PS2Runtime::initialize(const char *title)
+ #if defined(PLATFORM_VITA)
+         InitWindow(HOST_WINDOW_WIDTH, HOST_WINDOW_HEIGHT, title); // raylib vita does not support audio
+ #else
+-        SetConfigFlags(FLAG_WINDOW_RESIZABLE);
+-        InitWindow(HOST_WINDOW_WIDTH, HOST_WINDOW_HEIGHT, title);
++        const auto &videoHooks = ps2x::host::videoHooks();
++        SetConfigFlags(FLAG_WINDOW_RESIZABLE | videoHooks.windowFlags);
++        InitWindow(videoHooks.windowWidth > 0 ? videoHooks.windowWidth : HOST_WINDOW_WIDTH,
++                   videoHooks.windowHeight > 0 ? videoHooks.windowHeight : HOST_WINDOW_HEIGHT,
++                   title);
+         InitAudioDevice();
+         m_audioBackend.setAudioReady(IsAudioDeviceReady());
+ #endif
+-        SetTargetFPS(60);
++        {
++            const int targetFps = ps2x::host::videoHooks().targetFps;
++            SetTargetFPS(targetFps >= 0 ? targetFps : 60);
++        }
++        if (const auto &hooks = ps2x::host::videoHooks(); hooks.onWindowCreated)
++        {
++            hooks.onWindowCreated(hooks.user);
++        }
+         if (m_debugUiInitCallback)
+         {
+             m_debugUiInitCallback(*this, m_debugUiUserData);
+@@ -1055,9 +1066,8 @@ bool PS2Runtime::loadELF(const std::string &elfPath)
+     }
+     {
+         std::lock_guard<std::mutex> lock(m_asyncCallbackStackMutex);
+-        const uint32_t hardLimit = std::min(kGuestHeapHardLimit, PS2_RAM_SIZE);
+-        m_asyncCallbackStackFloor = std::min(std::max(hardLimit, suggestedHeapBase), PS2_RAM_SIZE);
+-        m_asyncCallbackStackTop = PS2_RAM_SIZE;
++        m_asyncCallbackStackFloor = kAsyncCallbackStackAreaFloor;
++        m_asyncCallbackStackTop = kAsyncCallbackStackAreaTop;
+     }
+ 
+     LoadedModule module;
+@@ -1909,7 +1919,14 @@ uint32_t PS2Runtime::guestMalloc(uint32_t size, uint32_t alignment)
+ {
+     std::lock_guard<std::mutex> lock(m_guestHeapMutex);
+     ensureGuestHeapInitializedLocked();
+-    return allocateGuestBlockLocked(size, alignment);
++    const uint32_t address = allocateGuestBlockLocked(size, alignment);
++    // PS2X_GUEST_MALLOC_LOG=1: report runtime-side guest allocations, which can
++    // collide with games that manage all of user RAM themselves.
++    static const bool s_log = std::getenv("PS2X_GUEST_MALLOC_LOG") != nullptr;
++    if (s_log)
++        std::cerr << "[guestMalloc] size=0x" << std::hex << size << " align=0x" << alignment << " -> 0x" << address
++                  << std::dec << std::endl;
++    return address;
+ }
+ 
+ uint32_t PS2Runtime::guestCalloc(uint32_t count, uint32_t size, uint32_t alignment)
+@@ -2547,6 +2564,9 @@ void PS2Runtime::run()
+         ClearBackground(BLACK);
+         const float srcWidth = static_cast<float>(std::max<uint32_t>(1u, presentWidth));
+         const float srcHeight = static_cast<float>(std::max<uint32_t>(1u, presentHeight));
++        const auto &videoHooks = ps2x::host::videoHooks();
++        if (!videoHooks.present || !videoHooks.present(frameTex, srcWidth, srcHeight, videoHooks.user))
++        {
+         const float screenWidth = static_cast<float>(GetScreenWidth());
+         const float screenHeight = static_cast<float>(GetScreenHeight());
+         const float scale = std::min(screenWidth / srcWidth, screenHeight / srcHeight);
+@@ -2559,6 +2579,7 @@ void PS2Runtime::run()
+             dstWidth,
+             dstHeight};
+         DrawTexturePro(frameTex, srcRect, dstRect, Vector2{0.0f, 0.0f}, 0.0f, WHITE);
++        }
+         if (m_debugUiInitialized && m_debugUiDrawCallback)
+         {
+             m_debugUiDrawCallback(*this, m_debugUiUserData);
+@@ -2584,6 +2605,10 @@ void PS2Runtime::run()
+         m_debugUiShutdownCallback(*this, m_debugUiUserData);
+         m_debugUiInitialized = false;
+     }
++    if (const auto &hooks = ps2x::host::videoHooks(); hooks.onShutdown)
++    {
++        hooks.onShutdown(hooks.user);
++    }
+     UnloadTexture(frameTex);
+     CloseWindow();
+ 
+diff --git a/ps2xRuntime/src/lib/ps2_vif1_interpreter.cpp b/ps2xRuntime/src/lib/ps2_vif1_interpreter.cpp
+index f872edd..fb3d3f9 100644
+--- a/ps2xRuntime/src/lib/ps2_vif1_interpreter.cpp
++++ b/ps2xRuntime/src/lib/ps2_vif1_interpreter.cpp
+@@ -1,6 +1,52 @@
+ // Based on Blackline Interactive implementation
+ #include "runtime/ps2_memory.h"
+ #include <cstring>
++#include <chrono>
++#include <cstdio>
++#include <cstdlib>
++
++namespace
++{
++    // PS2X_VU1_TRACE=<seconds>[,<mscal count>]: from <seconds> after start, log VIF1 commands and dump VU1
++    // data memory at each MSCAL (vu1_trace.txt, vu1_data_NN.bin, vu1_code.bin). Debugging only.
++    struct Vif1Trace
++    {
++        FILE *file = nullptr;
++        uint32_t left = 0;
++        double start = 0.0;
++        bool enabled = false;
++        std::chrono::steady_clock::time_point origin = std::chrono::steady_clock::now();
++    };
++
++    Vif1Trace &vif1Trace()
++    {
++        static Vif1Trace trace = []()
++        {
++            Vif1Trace t;
++            if (const char *env = std::getenv("PS2X_VU1_TRACE"))
++            {
++                t.enabled = true;
++                t.start = std::atof(env);
++                const char *comma = std::strchr(env, ',');
++                t.left = comma ? static_cast<uint32_t>(std::atoi(comma + 1)) : 40u;
++            }
++            return t;
++        }();
++        return trace;
++    }
++
++    FILE *vif1TraceFile()
++    {
++        Vif1Trace &t = vif1Trace();
++        if (!t.enabled || t.left == 0u)
++            return nullptr;
++        if (std::chrono::duration<double>(std::chrono::steady_clock::now() - t.origin).count() < t.start)
++            return nullptr;
++        if (!t.file)
++            t.file = std::fopen("vu1_trace.txt", "w");
++        return t.file;
++    }
++}
+ 
+ enum VIFCmd : uint8_t
+ {
+@@ -362,18 +408,24 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
+             vif1_regs.ofst = imm & 0x3FFu;
+             vif1_regs.tops = vif1_regs.base & 0x3FFu;
+             vif1_regs.stat &= ~(1u << 7); // clear DBF
++            if (FILE *tf = vif1TraceFile())
++                std::fprintf(tf, "OFFSET 0x%x\n", imm & 0x3FFu);
+             continue;
+         }
+         else if (opcode == VIF_BASE)
+         {
+             // BASE only updates the base register. TOPS changes on OFFSET/MSCAL.
+             vif1_regs.base = imm & 0x3FFu;
++            if (FILE *tf = vif1TraceFile())
++                std::fprintf(tf, "BASE 0x%x\n", imm & 0x3FFu);
+             continue;
+         }
+         else if (opcode == VIF_ITOP)
+         {
+             // ITOP VIFcode writes pending ITOPS; VU XITOP observes it after MSCAL/MSCNT.
+             vif1_regs.itops = imm & 0x3FFu;
++            if (FILE *tf = vif1TraceFile())
++                std::fprintf(tf, "ITOP 0x%x\n", imm & 0x3FFu);
+             continue;
+         }
+         else if (opcode == VIF_STMOD)
+@@ -416,6 +468,61 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
+                 vif1_regs.tops = (vif1_regs.base + vif1_regs.ofst) & 0x3FFu;
+             vif1_regs.stat ^= (1u << 7); // toggle DBF
+ 
++            {
++                FILE *traceFile = m_vu1Data ? vif1TraceFile() : nullptr;
++                if (traceFile)
++                {
++                    static bool codeDumped = false;
++                    if (!codeDumped && m_vu1Code)
++                    {
++                        codeDumped = true;
++                        if (FILE *codeFile = std::fopen("vu1_code.bin", "wb"))
++                        {
++                            std::fwrite(m_vu1Code, 1, PS2_VU1_CODE_SIZE, codeFile);
++                            std::fclose(codeFile);
++                        }
++                    }
++                    if (traceFile)
++                    {
++                        std::fprintf(traceFile, "MSCAL pc=0x%x top=0x%x itop=0x%x base=0x%x ofst=0x%x\n", startPC, runTop, runItop,
++                                     vif1_regs.base, vif1_regs.ofst);
++                        auto dump = [&](const char *label, uint32_t firstQw, uint32_t count)
++                        {
++                            for (uint32_t q = 0; q < count; ++q)
++                            {
++                                const uint32_t qw = (firstQw + q) & 0x3FFu;
++                                uint32_t w[4];
++                                float f[4];
++                                std::memcpy(w, m_vu1Data + qw * 16u, 16);
++                                std::memcpy(f, w, 16);
++                                std::fprintf(traceFile, "  %s %03x: %08x %08x %08x %08x | %g %g %g %g\n", label, qw, w[0], w[1], w[2], w[3],
++                                             f[0], f[1], f[2], f[3]);
++                            }
++                        };
++                        dump("lo", 0u, 0x60u);
++                        dump("top", runTop, 0x60u);
++                        {
++                            static uint32_t snapshotIndex = 0;
++                            char name[64];
++                            std::snprintf(name, sizeof(name), "vu1_data_%02u.bin", snapshotIndex++);
++                            if (FILE *snap = std::fopen(name, "wb"))
++                            {
++                                std::fwrite(m_vu1Data, 1, PS2_VU1_DATA_SIZE, snap);
++                                std::fclose(snap);
++                            }
++                        }
++                        Vif1Trace &t = vif1Trace();
++                        if (--t.left == 0u)
++                        {
++                            std::fclose(t.file);
++                            t.file = nullptr;
++                        }
++                        else
++                            std::fflush(traceFile);
++                    }
++                }
++            }
++
+             if (m_vu1MscalCallback)
+                 m_vu1MscalCallback(startPC, runTop, runItop);
+             continue;
+@@ -571,6 +678,9 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
+                 vuAddr = (vuAddr + (vif1_regs.tops & 0x3FFu)) & 0x3FFu;
+ 
+             const bool zeroExtend = (imm & 0x4000u) != 0u;
++            if (FILE *tf = vif1TraceFile())
++                std::fprintf(tf, "UNPACK vn=%u vl=%u num=%u addr=0x%x(imm 0x%x flg=%u usn=%u) cycle=%x mode=%u mask=%d\n", vn, vl, writeVectorCount, vuAddr,
++                             imm & 0x3FFu, (imm >> 15) & 1u, (imm >> 14) & 1u, vif1_regs.cycle, vif1_regs.mode, maskEnable ? 1 : 0);
+ 
+             if (m_vu1Data && totalBytes > 0 && pos + totalBytes <= sizeBytes)
+             {
+@@ -697,13 +807,14 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
+                     }
+                     else if (vl == 3u && vn == 3u)
+                     {
+-                        // V4-5: packed color-like format in a single 16-bit value.
++                        // V4-5: RGBA5551 expanded to 8 bits per channel, as the VIF does in hardware
++                        // (R,G,B shifted left by 3, A to bit 7; same as PCSX2's UNPACK_V4_5).
+                         uint16_t packed = 0;
+                         std::memcpy(&packed, srcVec, sizeof(packed));
+-                        decompressed[0] = packed & 0x1Fu;
+-                        decompressed[1] = (packed >> 5) & 0x1Fu;
+-                        decompressed[2] = (packed >> 10) & 0x1Fu;
+-                        decompressed[3] = (packed >> 15) & 0x01u;
++                        decompressed[0] = (packed & 0x1Fu) << 3;
++                        decompressed[1] = ((packed >> 5) & 0x1Fu) << 3;
++                        decompressed[2] = ((packed >> 10) & 0x1Fu) << 3;
++                        decompressed[3] = ((packed >> 15) & 0x01u) << 7;
+                     }
+                     else
+                     {
+diff --git a/ps2xRuntime/src/lib/vu/ps2_vu1_core.cpp b/ps2xRuntime/src/lib/vu/ps2_vu1_core.cpp
+index f19e281..d06a7fe 100644
+--- a/ps2xRuntime/src/lib/vu/ps2_vu1_core.cpp
++++ b/ps2xRuntime/src/lib/vu/ps2_vu1_core.cpp
+@@ -6,6 +6,10 @@
+ 
+ #include <algorithm>
+ #include <cfenv>
++#include <chrono>
++#include <string>
++#include <vector>
++#include <cstring>
+ #include <cmath>
+ #include <cstdio>
+ #include <cstdlib>
+@@ -58,6 +62,8 @@ uint8_t VU1Interpreter::vfReadLanes(const InstructionUsage &usage, uint8_t reg)
+     return 0u;
+ }
+ 
++static const auto s_vu1LogOrigin = std::chrono::steady_clock::now();
++
+ VU1Interpreter::VU1Interpreter(Unit unit)
+     : m_unit(unit)
+ {
+@@ -73,6 +79,7 @@ void VU1Interpreter::resetScheduler()
+     m_vfWritePipeline = {};
+     m_viWritePipeline = {};
+     m_accWritePipeline = {};
++    m_nextCommitCycle = kNoPendingCommit;
+     m_xgkick = {};
+     m_vfReady = {};
+     m_viReady = {};
+@@ -533,6 +540,7 @@ void VU1Interpreter::updateFmacFlags(const uint8_t laneFlags[4], uint8_t dest,
+     entry->valid = true;
+     entry->issueCycle = m_cycle;
+     entry->readyCycle = m_cycle + kFmacLatency;
++    notePending(entry->readyCycle);
+     entry->mac = mac;
+     entry->status = status;
+     entry->extraSticky = extraSticky;
+@@ -572,6 +580,7 @@ void VU1Interpreter::queueFsset(uint16_t immediate)
+             entry.valid = true;
+             entry.issueCycle = m_cycle;
+             entry.readyCycle = m_cycle + kFmacLatency;
++            notePending(entry.readyCycle);
+             entry.status = static_cast<uint32_t>(immediate) & 0xFC0u;
+             entry.writesSticky = true;
+             return;
+@@ -591,6 +600,7 @@ void VU1Interpreter::queueClip(uint32_t clip)
+             entry.valid = true;
+             entry.issueCycle = m_cycle;
+             entry.readyCycle = m_cycle + kFmacLatency;
++            notePending(entry.readyCycle);
+             entry.clip = m_workingClip;
+             entry.writesClip = true;
+             return;
+@@ -615,6 +625,7 @@ void VU1Interpreter::queueFcset(uint32_t clip)
+             entry.valid = true;
+             entry.issueCycle = m_cycle;
+             entry.readyCycle = m_cycle + kFmacLatency;
++            notePending(entry.readyCycle);
+             entry.clip = m_workingClip;
+             entry.writesClip = true;
+             return;
+@@ -629,6 +640,7 @@ void VU1Interpreter::queueQ(float value, uint32_t latency, uint32_t statusDi)
+     value = normalizeResult(value, ignoredFlags);
+     m_fdiv.valid = true;
+     m_fdiv.readyCycle = m_cycle + latency;
++    notePending(m_fdiv.readyCycle);
+     m_fdiv.value = value;
+     m_fdiv.statusDi = statusDi & 0x30u;
+ }
+@@ -643,6 +655,7 @@ void VU1Interpreter::queueP(float value, uint32_t latency)
+         {
+             entry.valid = true;
+             entry.readyCycle = m_cycle + latency;
++            notePending(entry.readyCycle);
+             entry.value = value;
+             // EFU throughput is one cycle shorter than result visibility.
+             m_efuResourceReady = m_cycle + (latency > 0u ? latency - 1u : 0u);
+@@ -660,6 +673,7 @@ void VU1Interpreter::queueStore(uint32_t address, const uint32_t words[4], uint8
+         {
+             store.valid = true;
+             store.readyCycle = m_cycle + 1u;
++            notePending(store.readyCycle);
+             store.address = address;
+             store.laneMask = laneMask;
+             std::copy(words, words + 4, store.words.begin());
+@@ -681,6 +695,7 @@ void VU1Interpreter::queueVfWrite(uint8_t reg, uint8_t laneMask,
+             write = {};
+             write.valid = true;
+             write.readyCycle = m_cycle + latency;
++            notePending(write.readyCycle);
+             write.sequence = ++m_nextWriteSequence;
+             write.reg = reg;
+             write.laneMask = laneMask;
+@@ -707,6 +722,7 @@ void VU1Interpreter::queueViWrite(uint8_t reg, int32_t value, uint32_t latency)
+             write = {};
+             write.valid = true;
+             write.readyCycle = m_cycle + latency;
++            notePending(write.readyCycle);
+             write.sequence = ++m_nextWriteSequence;
+             write.reg = reg;
+             write.value = value;
+@@ -728,6 +744,7 @@ void VU1Interpreter::queueAccWrite(uint8_t laneMask, const float value[4], uint3
+             write = {};
+             write.valid = true;
+             write.readyCycle = m_cycle + latency;
++            notePending(write.readyCycle);
+             write.sequence = ++m_nextWriteSequence;
+             write.laneMask = laneMask;
+             std::copy(value, value + 4, write.value.begin());
+@@ -742,8 +759,42 @@ void VU1Interpreter::queueAccWrite(uint8_t laneMask, const float value[4], uint3
+     reportReservedInstruction(true, 0xFFFFFFF5u);
+ }
+ 
++void VU1Interpreter::notePending(uint64_t readyCycle)
++{
++    if (readyCycle < m_nextCommitCycle)
++        m_nextCommitCycle = readyCycle;
++}
++
++void VU1Interpreter::recomputeNextCommitCycle()
++{
++    uint64_t next = kNoPendingCommit;
++    auto consider = [&next](bool valid, uint64_t ready) {
++        if (valid && ready < next)
++            next = ready;
++    };
++    for (const FlagPipelineEntry &entry : m_flagPipeline)
++        consider(entry.valid, entry.readyCycle);
++    consider(m_fdiv.valid, m_fdiv.readyCycle);
++    for (const ScalarPipelineEntry &entry : m_efu)
++        consider(entry.valid, entry.readyCycle);
++    for (const PendingStore &store : m_storePipeline)
++        consider(store.valid, store.readyCycle);
++    for (const PendingVfWrite &write : m_vfWritePipeline)
++        consider(write.valid, write.readyCycle);
++    for (const PendingViWrite &write : m_viWritePipeline)
++        consider(write.valid, write.readyCycle);
++    for (const PendingAccWrite &write : m_accWritePipeline)
++        consider(write.valid, write.readyCycle);
++    m_nextCommitCycle = next;
++}
++
+ void VU1Interpreter::commitReadyPipelines()
+ {
++    // Nothing in flight is due yet: skip scanning ~50 pipeline slots. This
++    // runs every emulated cycle, so the scan dominated VU1 time.
++    if (m_cycle < m_nextCommitCycle)
++        return;
++
+     for (FlagPipelineEntry &entry : m_flagPipeline)
+     {
+         if (!entry.valid || entry.readyCycle > m_cycle)
+@@ -838,6 +889,7 @@ void VU1Interpreter::commitReadyPipelines()
+         }
+         write = {};
+     }
++    recomputeNextCommitCycle();
+ }
+ 
+ void VU1Interpreter::progressXgkick()
+@@ -957,27 +1009,8 @@ void VU1Interpreter::advanceTo(uint64_t targetCycle)
+ 
+ bool VU1Interpreter::pipelinesPending() const
+ {
+-    if (m_fdiv.valid || m_xgkick.active)
+-        return true;
+-    for (const ScalarPipelineEntry &entry : m_efu)
+-        if (entry.valid)
+-            return true;
+-    for (const FlagPipelineEntry &entry : m_flagPipeline)
+-        if (entry.valid)
+-            return true;
+-    for (const PendingStore &store : m_storePipeline)
+-        if (store.valid)
+-            return true;
+-    for (const PendingVfWrite &write : m_vfWritePipeline)
+-        if (write.valid)
+-            return true;
+-    for (const PendingViWrite &write : m_viWritePipeline)
+-        if (write.valid)
+-            return true;
+-    for (const PendingAccWrite &write : m_accWritePipeline)
+-        if (write.valid)
+-            return true;
+-    return false;
++    // Every valid entry keeps m_nextCommitCycle below kNoPendingCommit.
++    return m_xgkick.active || m_nextCommitCycle != kNoPendingCommit;
+ }
+ 
+ void VU1Interpreter::flushPipelines()
+@@ -1436,12 +1469,12 @@ VU1Interpreter::InstructionUsage VU1Interpreter::decodeLowerUsage(uint32_t lower
+     case 0x74:
+     case 0x75:
+     case 0x76:
+-    case 0x77:
+     case 0x78:
+     case 0x79:
+     case 0x7A:
+     case 0x7C:
+     case 0x7D:
++    case 0x7E:
+         if (m_unit == Unit::VU0)
+         {
+             usage.reserved = true;
+@@ -1453,17 +1486,17 @@ VU1Interpreter::InstructionUsage VU1Interpreter::decodeLowerUsage(uint32_t lower
+         case 0x70:
+             usage.latency = 11u;
+             break;
+-        case 0x71:
+-        case 0x72:
+-        case 0x77:
++        case 0x71: // ERSADD
++        case 0x72: // ELENG
++        case 0x79: // ERSQRT
+             usage.latency = 18u;
+             break;
+         case 0x73:
+             usage.latency = 24u;
+             break;
+-        case 0x74:
+-        case 0x75:
+-        case 0x7C:
++        case 0x74: // EATANxy
++        case 0x75: // EATANxz
++        case 0x7D: // EATAN
+             usage.latency = 54u;
+             break;
+         case 0x76:
+@@ -1471,10 +1504,10 @@ VU1Interpreter::InstructionUsage VU1Interpreter::decodeLowerUsage(uint32_t lower
+         case 0x7A:
+             usage.latency = 12u;
+             break;
+-        case 0x79:
++        case 0x7C: // ESIN
+             usage.latency = 29u;
+             break;
+-        case 0x7D:
++        case 0x7E: // EEXP
+             usage.latency = 44u;
+             break;
+         default:
+@@ -1545,7 +1578,7 @@ void VU1Interpreter::rebuildDecodedCodeCache(const uint8_t *vuCode, uint32_t cod
+     m_decodedCodeCacheValid = true;
+ }
+ 
+-VU1Interpreter::DecodedInstructionPair VU1Interpreter::getDecodedInstructionPairForPc(
++const VU1Interpreter::DecodedInstructionPair &VU1Interpreter::getDecodedInstructionPairForPc(
+     const uint8_t *vuCode, uint32_t codeSize, PS2Memory *memory, uint32_t pc)
+ {
+     if ((pc & 7u) != 0u)
+@@ -1568,7 +1601,10 @@ VU1Interpreter::DecodedInstructionPair VU1Interpreter::getDecodedInstructionPair
+     }
+     const uint32_t pairIndex = pc / 8u;
+     if (pairIndex >= kMaxDecodedPairs)
+-        return decodeInstructionPair(vuCode, pc);
++    {
++        m_uncachedDecodedPair = decodeInstructionPair(vuCode, pc);
++        return m_uncachedDecodedPair;
++    }
+     return m_decodedCodeCache[pairIndex];
+ }
+ 
+@@ -1633,13 +1669,89 @@ void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
+     const bool useVuRounding = std::fesetround(FE_TOWARDZERO) == 0;
+     const uint64_t budgetEnd = m_cycle + maxCycles;
+     bool programEnded = false;
++    // PS2X_VU1_RUNAWAY=1: keep each VU1 run's first 4096 executed pairs and its starting data memory,
++    // and write them (vu1_runaway.txt / vu1_runaway_data.bin / vu1_runaway_code.bin) for the first run
++    // that exhausts its cycle budget. Debugging only.
++    static const bool s_runawayTrace = std::getenv("PS2X_VU1_RUNAWAY") != nullptr;
++    static std::string s_runawayLog;
++    static std::vector<uint8_t> s_runawayData;
++    static bool s_runawayWritten = false;
++    const bool runawayActive = s_runawayTrace && !s_runawayWritten && m_unit == Unit::VU1;
++    if (runawayActive)
++    {
++        s_runawayLog.clear();
++        char header[128];
++        std::snprintf(header, sizeof(header), "RUN pc=0x%x top=0x%x itop=0x%x cycle=%llu\n", m_state.pc, m_state.top,
++                      m_state.itop, static_cast<unsigned long long>(m_cycle));
++        s_runawayLog += header;
++        for (int r = 1; r < 16; ++r)
++        {
++            std::snprintf(header, sizeof(header), " vi%d=%x", r, static_cast<uint16_t>(m_state.vi[r]));
++            s_runawayLog += header;
++        }
++        s_runawayLog += "\n";
++        s_runawayData.assign(vuData, vuData + dataSize);
++    }
++    uint32_t runawayLines = 0;
+     while (m_cycle < budgetEnd && !m_stopRequested)
+     {
+         commitReadyPipelines();
+         if (m_state.pc + 8u > codeSize)
+             break;
++        if (runawayActive && runawayLines < 4096u)
++        {
++            ++runawayLines;
++            char line[160];
++            uint32_t pair[2];
++            std::memcpy(pair, vuCode + m_state.pc, sizeof(pair));
++            int n = std::snprintf(line, sizeof(line), "%04x %08x %08x vi:", m_state.pc, pair[1], pair[0]);
++            for (int r = 1; r < 16 && n < 150; ++r)
++                n += std::snprintf(line + n, sizeof(line) - n, " %x", static_cast<uint16_t>(m_state.vi[r]));
++            s_runawayLog += line;
++            s_runawayLog += "\n";
++        }
+ 
+-        const DecodedInstructionPair decoded = getDecodedInstructionPairForPc(vuCode, codeSize, memory, m_state.pc);
++        const DecodedInstructionPair &decoded = getDecodedInstructionPairForPc(vuCode, codeSize, memory, m_state.pc);
++        // PS2X_VU1_EXEC_TRACE=<seconds>[,<programs>]: log every executed pair (pc, upper, lower, VI1-15) of
++        // the next <programs> VU1 runs to vu1_exec.txt. Debugging only.
++        if (m_unit == Unit::VU1)
++        {
++            static const char *env = std::getenv("PS2X_VU1_EXEC_TRACE");
++            static const auto origin = std::chrono::steady_clock::now();
++            static uint32_t runsLeft = env ? (std::strchr(env, ',') ? static_cast<uint32_t>(std::atoi(std::strchr(env, ',') + 1)) : 3u) : 0u;
++            static FILE *file = nullptr;
++            static const VU1Interpreter *lastRunOwner = nullptr;
++            static uint64_t lastRunCycleStart = ~0ull;
++            if (runsLeft > 0u && std::chrono::duration<double>(std::chrono::steady_clock::now() - origin).count() >= std::atof(env))
++            {
++                if (!file)
++                    file = std::fopen("vu1_exec.txt", "w");
++                if (file)
++                {
++                    if (lastRunOwner != this || lastRunCycleStart != budgetEnd)
++                    {
++                        if (lastRunOwner != nullptr && --runsLeft == 0u)
++                        {
++                            std::fclose(file);
++                            file = nullptr;
++                        }
++                        else
++                            std::fprintf(file, "RUN top=0x%x itop=0x%x cycle=%llu t=%.2f\n", m_state.top, m_state.itop,
++                                         static_cast<unsigned long long>(m_cycle),
++                                         std::chrono::duration<double>(std::chrono::steady_clock::now() - origin).count());
++                        lastRunOwner = this;
++                        lastRunCycleStart = budgetEnd;
++                    }
++                    if (file)
++                    {
++                        std::fprintf(file, "%04x %08x %08x vi:", m_state.pc, decoded.upper, decoded.lower);
++                        for (int r = 1; r < 16; ++r)
++                            std::fprintf(file, " %x", static_cast<uint16_t>(m_state.vi[r]));
++                        std::fprintf(file, "\n");
++                    }
++                }
++            }
++        }
+         if (decoded.upperUsage.reserved || decoded.lowerUsage.reserved)
+         {
+             reportReservedInstruction(decoded.upperUsage.reserved, decoded.upperUsage.reserved ? decoded.upper : decoded.lower);
+@@ -1824,6 +1936,38 @@ void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
+             break;
+     }
+ 
++    // PS2X_VU1_BUDGET_LOG=1: report programs cut off by the cycle budget (no E bit reached).
++    if (runawayActive && !programEnded && !m_stopRequested)
++    {
++        s_runawayWritten = true;
++        if (FILE *f = std::fopen("vu1_runaway.txt", "w"))
++        {
++            std::fwrite(s_runawayLog.data(), 1, s_runawayLog.size(), f);
++            std::fclose(f);
++        }
++        if (FILE *f = std::fopen("vu1_runaway_data.bin", "wb"))
++        {
++            std::fwrite(s_runawayData.data(), 1, s_runawayData.size(), f);
++            std::fclose(f);
++        }
++        if (FILE *f = std::fopen("vu1_runaway_code.bin", "wb"))
++        {
++            std::fwrite(vuCode, 1, codeSize, f);
++            std::fclose(f);
++        }
++        std::fprintf(stderr, "[VU1] runaway program captured to vu1_runaway.txt\n");
++    }
++    if (!programEnded && m_unit == Unit::VU1 && std::getenv("PS2X_VU1_BUDGET_LOG"))
++    {
++        static uint32_t reported = 0;
++        if (reported++ < 20u)
++            std::fprintf(stderr, "[VU1] budget hit: t=%.2f pc=0x%x top=0x%x itop=0x%x cycle=%llu vi=%x,%x,%x,%x,%x\n",
++                         std::chrono::duration<double>(std::chrono::steady_clock::now() - s_vu1LogOrigin).count(), m_state.pc,
++                         m_state.top, m_state.itop, static_cast<unsigned long long>(m_cycle),
++                         static_cast<uint16_t>(m_state.vi[1]), static_cast<uint16_t>(m_state.vi[2]),
++                         static_cast<uint16_t>(m_state.vi[3]), static_cast<uint16_t>(m_state.vi[4]),
++                         static_cast<uint16_t>(m_state.vi[5]));
++    }
+     if (programEnded)
+     {
+         flushPipelines();
+diff --git a/ps2xRuntime/src/lib/vu/ps2_vu1_lower.cpp b/ps2xRuntime/src/lib/vu/ps2_vu1_lower.cpp
+index 94be789..5105bc0 100644
+--- a/ps2xRuntime/src/lib/vu/ps2_vu1_lower.cpp
++++ b/ps2xRuntime/src/lib/vu/ps2_vu1_lower.cpp
+@@ -283,8 +283,12 @@ void VU1Interpreter::execLower(uint32_t instr, uint8_t *vuData, uint32_t dataSiz
+     }
+     case 0x24: // JR
+     {
++        // Unlike conditional branches, JR/JALR read the current VI value: the "branch sees the value
++        // from before the preceding VI write" rule does not apply to jumps (PCSX2 microVU applies its
++        // branch VI-delay analysis to IBxx only). God of War II calls subroutines with
++        // "IADDIU vi14, vi0, n ; JALR vi15, vi14" and runs away if the old value is used.
+         uint8_t is = VIS(instr);
+-        uint32_t target = ((uint32_t)(uint16_t)readBranchVi(is) * 8u) & pcMask;
++        uint32_t target = ((uint32_t)(uint16_t)m_state.vi[is] * 8u) & pcMask;
+         m_state.branchPending = true;
+         m_state.branchTarget = target;
+         m_state.branchDelay = 1;
+@@ -294,7 +298,7 @@ void VU1Interpreter::execLower(uint32_t instr, uint8_t *vuData, uint32_t dataSiz
+     {
+         uint8_t it = VIT(instr);
+         uint8_t is = VIS(instr);
+-        uint32_t target = ((uint32_t)(uint16_t)readBranchVi(is) * 8u) & pcMask;
++        uint32_t target = ((uint32_t)(uint16_t)m_state.vi[is] * 8u) & pcMask; // see JR
+         if (it != 0)
+             m_state.vi[it] = (int32_t)((m_state.pc + 16) / 8);
+         m_state.branchPending = true;
+@@ -723,7 +727,7 @@ void VU1Interpreter::execLower(uint32_t instr, uint8_t *vuData, uint32_t dataSiz
+                 queueP(sum, 12u);
+                 return;
+             }
+-            case 0x77: // ERSQRT
++            case 0x79: // ERSQRT (PCSX2 LowerOP_T3_01[0x1E])
+             {
+                 const uint32_t component = (instr >> 21) & 3u;
+                 const float value = normalizeOperand(m_state.vf[vfS][component]);
+@@ -744,7 +748,7 @@ void VU1Interpreter::execLower(uint32_t instr, uint8_t *vuData, uint32_t dataSiz
+                 queueP(value >= 0.0f ? std::sqrt(value) : value, 12u);
+                 return;
+             }
+-            case 0x79: // ESIN
++            case 0x7C: // ESIN (T3_00[0x1F])
+             {
+                 const uint32_t component = (instr >> 21) & 3u;
+                 const float value = normalizeOperand(m_state.vf[vfS][component]);
+@@ -760,13 +764,13 @@ void VU1Interpreter::execLower(uint32_t instr, uint8_t *vuData, uint32_t dataSiz
+             }
+             case 0x7B: // WAITP
+                 return;
+-            case 0x7C: // EATAN
++            case 0x7D: // EATAN (T3_01[0x1F])
+             {
+                 const uint32_t component = (instr >> 21) & 3u;
+                 queueP(vuEatan(normalizeOperand(m_state.vf[vfS][component])), 54u);
+                 return;
+             }
+-            case 0x7D: // EEXP
++            case 0x7E: // EEXP (T3_10[0x1F]); 0x77 and 0x7F are unassigned
+             {
+                 const uint32_t component = (instr >> 21) & 3u;
+                 queueP(vuEexp(normalizeOperand(m_state.vf[vfS][component])), 44u);
+diff --git a/ps2xTest/src/ps2_gs_tests.cpp b/ps2xTest/src/ps2_gs_tests.cpp
+index 6c1bdf0..6b65fd3 100644
+--- a/ps2xTest/src/ps2_gs_tests.cpp
++++ b/ps2xTest/src/ps2_gs_tests.cpp
+@@ -5884,8 +5884,10 @@ void register_ps2_gs_tests()
+                      "VSync callback should receive a positive tick value");
+             t.Equals(g_gsSyncCallbackGp.load(std::memory_order_acquire), kGsCallbackGp,
+                      "callback invocation should preserve the registered GP");
+-            t.IsTrue(g_gsSyncCallbackSp.load(std::memory_order_acquire) >= 0x01F00000u,
+-                     "callback invocation should use the reserved async stack pool");
++            const uint32_t callbackSp = g_gsSyncCallbackSp.load(std::memory_order_acquire);
++            t.IsTrue(callbackSp > PS2Runtime::kAsyncCallbackStackAreaFloor &&
++                         callbackSp <= PS2Runtime::kAsyncCallbackStackAreaTop,
++                     "callback invocation should use the reserved async stack pool in the kernel area");
+             t.IsTrue(g_gsSyncCallbackSp.load(std::memory_order_acquire) != kGsCallbackCallerSp,
+                      "callback invocation must not reuse the caller stack");
+         });
+diff --git a/ps2xTest/src/ps2_vu1_tests.cpp b/ps2xTest/src/ps2_vu1_tests.cpp
+index 0754b69..b8a347b 100644
+--- a/ps2xTest/src/ps2_vu1_tests.cpp
++++ b/ps2xTest/src/ps2_vu1_tests.cpp
+@@ -809,9 +809,11 @@ void register_ps2_vu1_tests()
+             };
+             constexpr EfuCase cases[] = {
+                 {0x70u, 11u}, {0x71u, 18u}, {0x72u, 18u}, {0x73u, 24u},
+-                {0x74u, 54u}, {0x75u, 54u}, {0x76u, 12u}, {0x77u, 18u},
+-                {0x78u, 12u}, {0x79u, 29u}, {0x7Au, 12u}, {0x7Cu, 54u},
+-                {0x7Du, 44u}};
++                // Opcode = (bits 6-10 << 2) | bits 0-1, as in PCSX2's LowerOP_T3 tables:
++                // ESQRT 0x78, ERSQRT 0x79, ERCPR 0x7A, ESIN 0x7C, EATAN 0x7D, EEXP 0x7E.
++                {0x74u, 54u}, {0x75u, 54u}, {0x76u, 12u}, {0x78u, 12u},
++                {0x79u, 18u}, {0x7Au, 12u}, {0x7Cu, 29u}, {0x7Du, 54u},
++                {0x7Eu, 44u}};
+ 
+             for (const EfuCase &efu : cases)
+             {
+@@ -1053,7 +1055,7 @@ void register_ps2_vu1_tests()
+                      "the flag-driven branch should arrive at its target");
+         });
+ 
+-        tc.Run("JR shares the one-instruction VI branch visibility rule", [](TestCase &t)
++        tc.Run("JR immediately after a VI write jumps to the new value", [](TestCase &t)
+         {
+             Vu1Fixture fx;
+             t.IsTrue(fx.initialize(), "VU1 fixture should initialize");
+@@ -1080,14 +1082,17 @@ void register_ps2_vu1_tests()
+                         fx.data, PS2_VU1_DATA_SIZE, fx.gs, &fx.mem,
+                         0u, 0u, 0u, 4u);
+ 
++            // The conditional-branch VI delay does not apply to jumps (PCSX2 microVU agrees), and
++            // God of War II relies on it: "IADDIU vi14, vi0, n ; JALR vi15, vi14".
++            // Cycles: IADDIU (pc 0), JR vi1=2 (pc 8), delay slot (pc 16), target pc 16 again.
+             t.Equals(vu1.state().vi[1], 2,
+                      "the pending IALU write should still commit normally");
+             t.Equals(vu1.state().vi[2], 2,
+-                     "JR should execute exactly one delay-slot pair");
++                     "JR should execute its delay-slot pair");
+             t.Equals(vu1.state().vi[3], 0,
+-                     "JR should skip the sequential instruction after its delay slot");
+-            t.Equals(vu1.state().vi[4], 4,
+-                     "JR immediately after a VI write should branch using the previous VI value");
++                     "JR to pc 16 should not have reached pc 24 within four cycles");
++            t.Equals(vu1.state().vi[4], 0,
++                     "JR immediately after a VI write must not branch to the previous VI value (pc 32)");
+         });
+ 
+         tc.Run("MPG upload invalidates cached VU1 decode before MSCAL", [](TestCase &t)
