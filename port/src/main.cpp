@@ -202,6 +202,9 @@ int main(int argc, char **argv)
                   gow2::toUtf8(iniPath) + ")");
             return 1;
         }
+        // The runtime reads this when it first advances the IOP; an explicit environment value wins.
+        if (settings.realtimeAudio && !std::getenv("PS2X_IOP_REALTIME"))
+            gow2::platform::setEnvironment("PS2X_IOP_REALTIME", "1");
         std::error_code ec;
         if (!fs::exists(settings.isoPath, ec))
         {

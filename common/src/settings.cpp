@@ -152,6 +152,7 @@ namespace gow2
                 else if (section == "audio")
                 {
                     if (key == "master_volume") s.masterVolume = std::clamp(std::stof(val), 0.0f, 1.0f);
+                    else if (key == "realtime_audio") s.realtimeAudio = toBool(val);
                 }
             }
             catch (...)
@@ -205,7 +206,9 @@ namespace gow2
         out << "\n";
 
         out << "[audio]\n"
-            << "master_volume = " << s.masterVolume << "\n";
+            << "master_volume = " << s.masterVolume << "\n"
+            << "; Keep the sound processor at real-time speed even when the game renders slowly.\n"
+            << "realtime_audio = " << (s.realtimeAudio ? "true" : "false") << "\n";
         return bool(out);
     }
 }

@@ -40,6 +40,15 @@ namespace gow2::platform
         return executableDir() / "userdata";
     }
 
+    void setEnvironment(const char *name, const char *value)
+    {
+#if defined(_WIN32)
+        _putenv_s(name, value);
+#else
+        setenv(name, value, 1);
+#endif
+    }
+
     void showError(const std::string &utf8Message)
     {
         std::cerr << "error: " << utf8Message << std::endl;

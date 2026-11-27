@@ -15,7 +15,7 @@
 | Language select → main menu → difficulty select | working |
 | Intro FMV after New Game | stream decodes; the game requests only one picture and doesn't move on to the level yet |
 | Menu rendering | right as far as checked: 3D title scene, logo, text; the cloth/fire hatching is fixed. Open: darker trapezoid panel behind the menu (probably intended) |
-| Menu frame rate | slow (~4–5 VSyncs/s); VU1 interpretation dominates |
+| Menu frame rate | ~5.3 VSyncs/s (from 1.4); VU1 interpretation dominates, GS has spare capacity |
 
 ## Bring-up log (2026-11-27)
 
@@ -138,13 +138,30 @@ keep `GoW2Recomp.pdb` beside the exe). At the main menu:
   was 37% of the game thread. It now skips the scan until something is due
   (`m_nextCommitCycle`), which doubled menu speed (1.4 → 3 VSyncs/s). All
   ps2recomp VU1 tests still pass.
-- What's left is spread out: commit/recompute ~27%, `normalizeOperand` 13%
-  (an out-of-line call; the dev build is RelWithDebInfo = `/Ob1`, so
-  Release will inline more), `calculatePairReadyCycle` 12%.
-- Interpreter micro-optimizations can give maybe another 1.5–2×. Full speed
-  (~50 fps, roughly 25× from here) needs VU1 microprogram recompilation
-  (translate each uploaded microprogram to native code, cached by hash),
-  the way the EE code already is.
+- Second round: pipeline entries are tracked with per-pipeline bitmasks, so a
+  commit touches only live slots; `normalizeOperand` is inlined; the dev
+  build uses `/O2 /Ob2` like Release. The menu went from 3 to 5 VSyncs/s.
+- GS `FINISH` used to wait for the GS thread to drain, which serialized the
+  EE and the GS every frame. With the GS thread enabled it now only orders
+  drawing: commands stay in queue order and every readback syncs on its own.
+  `PS2X_GS_FINISH_SYNC=1` restores the old wait.
+- Where it stands (main menu, 24-thread CPU): ~5.3 VSyncs/s, up from 1.4.
+  The game thread is ~83% busy, almost all VU1 interpretation. The GS thread
+  is ~50% busy and its 7 raster workers ~85% idle, so the GS isn't the
+  limit. Full speed (~50) needs about 10x more VU1 throughput, which means
+  recompiling VU1 microprograms to native code (cached by hash), the way the
+  EE code already is. Interpreter tuning alone won't get there.
+
+## Audio (later priority)
+
+Sound is produced: the IOP's SPU2 mix (`PS2X_AUDIO_CAPTURE=out.wav`) has real
+content. It plays far too slowly because the IOP is clocked from emulated EE
+cycles: at ~5 VSyncs/s the audio arrives at ~6% of real time.
+`PS2X_IOP_REALTIME=1` (INI `realtime_audio`, off by default) gives the IOP at
+least wall-clock time. It improved the menu from ~2,800 to ~10,500
+samples/s, but overshoots when the EE runs faster than real time. Needs a
+proper design (IOP on its own real-time clock with EE/IOP handshakes kept
+consistent).
 
 ## Rendering (open items)
 
@@ -152,8 +169,6 @@ Fixes 9–11 above made the menus render properly
 (`install/screenshots/main-menu.png`, `choose-difficulty.png`). Still open:
 - A darker trapezoid panel behind the menus. It may be intended; needs a
   reference capture to judge.
-- Grainy, dotted cloth textures in the title scene, probably from missing
-  mipmapping in the CPU GS backend (check TEX1/MIPTBP handling).
 - Parallel rasterization differs from serial by about one pixel (ps2recomp
   tests "row-band parallel rasterization" and "batched triangles" fail by
   2 bytes on MSVC). Minor, but it should be byte-identical.

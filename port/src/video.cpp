@@ -254,6 +254,14 @@ void main() {
         // Runs on the main thread every host frame, so input is polled here too.
         input::update();
 
+        // The runtime opens the audio device with the window; apply [audio] master_volume once it exists.
+        static bool s_volumeApplied = false;
+        if (!s_volumeApplied && IsAudioDeviceReady())
+        {
+            SetMasterVolume(g.settings.masterVolume);
+            s_volumeApplied = true;
+        }
+
         // Alt+Enter / F11 toggle fullscreen.
         if (IsKeyPressed(KEY_F11) || ((IsKeyDown(KEY_LEFT_ALT) || IsKeyDown(KEY_RIGHT_ALT)) && IsKeyPressed(KEY_ENTER)))
             ToggleBorderlessWindowed();

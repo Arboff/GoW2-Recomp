@@ -69,6 +69,9 @@ namespace gow2
 
         // [audio]
         float masterVolume = 1.0f;
+        // Run the IOP (sound driver, SPU2, streaming) at least in real time even when the EE emulation is
+        // slower, so music and effects play at the right speed instead of crawling with the frame rate.
+        bool realtimeAudio = false; // experimental: overshoots when the EE runs faster than real time
 
         Settings();
         void resetKeyBindings();

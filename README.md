@@ -49,9 +49,12 @@ precision for multi-pass texturing.
 - **Rendering**: GS mipmapping isn't implemented yet (menus don't use it;
   gameplay will). The menu hatching artifacts are fixed (multi-pass depth
   precision).
-- **Performance**: VU1 is interpreted cycle by cycle and takes ~95% of the
-  game thread. Full speed needs VU1 microprogram recompilation.
-- **Audio**: route SPU2 output from the IOP to the host.
+- **Performance**: menus run at ~5 of 50 frames/s. VU1 (the PS2's vector
+  unit) is interpreted cycle by cycle and is the bottleneck; full speed needs
+  VU1 microprogram recompilation.
+- **Audio**: sound is generated but plays at the emulator's speed (far too
+  slow); an experimental real-time IOP clock exists (`realtime_audio` in the
+  INI).
 - **Later, PC enhancements**: GPU renderer for higher internal resolution
   (4K), ultrawide for the gameplay camera only (menus and cutscenes stay
   4:3), higher frame rates.
