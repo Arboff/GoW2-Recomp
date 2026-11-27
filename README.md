@@ -10,8 +10,7 @@ FSR 1 upscaling).
 >
 > This is an early bring-up. The recompiled game boots from your own ISO and
 > you can get through language select, the main menu and difficulty select,
-> but it runs at a few frames per second, many visual effects render
-> incorrectly, and it does not reach gameplay yet. There is no sound output.
+> but it runs at a few frames per second and does not reach gameplay yet. There is no sound output.
 > Expect crashes and rough edges. Detailed log: [docs/ROADMAP.md](docs/ROADMAP.md).
 
 ## What works so far
@@ -40,16 +39,16 @@ Runtime fixes found along the way (ps2recomp bugs exposed by this game) are in
 `patches/ps2recomp/`, intended to go upstream: VU1 JR/JALR register timing,
 VU1 EFU opcode table, VIF V4-5 unpack, interrupt stacks overlapping the game
 heap, GS interrupts, IOP file I/O, DVD dual-layer reads, boot arguments,
-libpad2 pressure data, and libmpeg Nodata callbacks.
+libpad2 pressure data, libmpeg Nodata callbacks, and rasterizer depth
+precision for multi-pass texturing.
 
 ## What remains
 
 - **Reach gameplay**: after difficulty select the intro movie decodes but
   the game doesn't continue to the first level yet.
-- **Visual effects**: post-processing effects (glow, blur, heat haze) show
-  hatching and stripe artifacts. These are likely in how the GS emulation
-  handles the game's framebuffer re-reads. Cloth textures look grainy
-  (probably missing mipmapping).
+- **Rendering**: GS mipmapping isn't implemented yet (menus don't use it;
+  gameplay will). The menu hatching artifacts are fixed (multi-pass depth
+  precision).
 - **Performance**: VU1 is interpreted cycle by cycle and takes ~95% of the
   game thread. Full speed needs VU1 microprogram recompilation.
 - **Audio**: route SPU2 output from the IOP to the host.

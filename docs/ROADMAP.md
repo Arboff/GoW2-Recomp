@@ -14,7 +14,7 @@
 | Presentation: 4:3 / stretch / integer, FSR 1 EASU + RCAS, fullscreen | working |
 | Language select → main menu → difficulty select | working |
 | Intro FMV after New Game | stream decodes; the game requests only one picture and doesn't move on to the level yet |
-| Menu rendering | mostly right: 3D title scene, logo and all text render. Open: a darker trapezoid panel behind the menu (may be intended), grainy cloth textures (likely missing mipmapping) |
+| Menu rendering | right as far as checked: 3D title scene, logo, text; the cloth/fire hatching is fixed. Open: darker trapezoid panel behind the menu (probably intended) |
 | Menu frame rate | slow (~4–5 VSyncs/s); VU1 interpretation dominates |
 
 ## Bring-up log (2026-11-27)
@@ -80,6 +80,16 @@ are in `config/gow2_sces54206.toml.in`.
     now decodes (MPEG-2 sequence header, 8 frames buffered).
 13. **Scripted input** (`GOW2_AUTOPRESS`) holds each press for 6 game pad
     reads instead of 0.25 s, so it works at low frame rates.
+14. **Hatching on cloth, walls and fire ("broken shaders").** It was not
+    post-processing. GoW2 draws a second texture layer over identical
+    geometry with ZTST=GEQUAL and no depth write. The CPU rasterizer
+    interpolated depth from single-precision barycentrics, which differed by
+    about one unit between its batched and per-pixel paths, so the second
+    layer failed the depth test on about half the pixels (checkerboard).
+    Depth now comes from a double-precision plane fitted through the
+    vertices in canonical order, identical on every path. Found with
+    `PS2X_GS_VRAMDUMP` + `tools/debug/gsvram.py`, which decode intermediate
+    render targets.
 
 How the menu works (useful for later UI work): pad state →
 `0x157868` accumulates pressed/released edges → `0x157570` matches the
@@ -154,12 +164,11 @@ Fixes 9–11 above made the menus render properly
    only ~3 times, then goes back to its render loop without showing the movie
    or loading the level. Check what it expects from the first picture (return
    value, image layout, `sceMpegIsEnd`, movie audio clock via SMPD).
-2. Visual effects ("broken shaders"): post-processing passes show diagonal
-   hatching and stripes. GoW2 re-reads its framebuffer as textures in other
-   pixel formats for glow and depth of field. Trace those passes with
-   `PS2X_GS_TRACE` and check cross-format reads, the texture page cache
-   (`copyOnMiss`), DATE/FBA and 16-bit targets. Also the remaining items
-   above.
+2. GS mipmapping is not implemented (MIPTBP is stored but only level 0 is
+   sampled). The menus don't use mipmaps; gameplay will.
+3. Audio: no sound output yet. Next step is to check ps2xIOP's SPU2
+   (`ps2xIOP/src/emulator/core/iop_spu2.cpp`) and how its output reaches
+   `ps2_audio_stream.cpp` on the host.
 3. Performance: VU1 microprogram recompiler (see Profiling).
 4. Ghidra function export, to replace the heuristic boundaries and resolve
    the 2,304 control-flow warnings (mostly `jr` jump tables).
