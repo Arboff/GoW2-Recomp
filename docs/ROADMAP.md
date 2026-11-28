@@ -168,6 +168,9 @@ Rendering/VU debugging (all write next to the executable):
   `PS2X_PALETTE_LOG=<s>` logs the order of VIF1 reads and fromSPR writes in
   the skinning-palette area.
 - `PS2X_MPEG_DUMP=1` saves the first served FMV pictures as PPM.
+- `PS2X_WATCH=<addr>,<bytes>[,<s>]` records slow-path guest stores
+  (scratchpad, I/O, VU memory) into a range, with the last guest PC and $ra,
+  and prints the last 256 when a fromSPR destination chain starts.
 - `tools/debug/vudis.py` disassembles VU micro code (upper and lower).
 
 
@@ -221,11 +224,24 @@ Fixes 9–11 and 14–16 above made the menus render properly. Still open:
   and high 10 bits relative to ITOP) places vertices far off-screen. The
   bind-pose frames are clean, so the fault is in the EE animation decode
   (keyframe decompression or scale channels; likely another recompiler
-  instruction bug, MMI halfword or COP2). Next: find the code that writes the
-  scratchpad palette before the fromSPR chain (the destination tags sit at
-  SPR 0x0000; blocks of 420/248 qw go to 0x5068a0/0x508360,
-  0x5680a0/0x569b60 and similar), then check its instructions against the EE
-  manual the way the MMI permutes were checked.
+  instruction bug, MMI halfword or COP2). Traced so far
+  (`PS2X_WATCH=<spr addr>,<bytes>,<s>` dumps the last stores into the
+  scratchpad when the fromSPR chain fires):
+  - `0x1670F8` is the per-model skinning update. It kicks the fromSPR
+    destination chain (SADR 0x70000000, CHCR 0x104).
+  - `0x144828` (called from `0x1676c0`) writes the final palette rows into
+    the scratchpad: three matrix products per bone over a `plzcw` bone-mask
+    loop.
+  - Its inputs come from `0x133DB0` (stores at `0x134070`-`0x134088`), which
+    builds scale/offset matrices with `pcpyld`/`ppacw`/`vmr32` (all verified)
+    and multiplies them by matrices from `func_18C748`.
+  - `0x13BFE0` is the node hierarchy (world = local x parent).
+  - The scratchpad is also scratch space for other code (vertex-normal
+    accumulation at `0x103968`), so watch at the moment of the DMA.
+
+  The instructions read by hand in these functions all translate correctly.
+  Next step: a systematic check of every COP2/MMI/FPU translation the game
+  uses against a reference model, instead of tracing function by function.
 - The VIF leaves the w lane untouched for V3 unpacks and z/w for V2. PCSX2
   (hardware-tested) writes w = the next element for V3 and x,y,x,y for V2.
   Not yet changed; nothing seen depends on it so far.

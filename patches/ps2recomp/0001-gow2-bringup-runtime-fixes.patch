@@ -2164,7 +2164,7 @@ index 238edd3..692e3c7 100644
  {
      m_inputSource = std::move(source);
 diff --git a/ps2xRuntime/src/lib/ps2_memory.cpp b/ps2xRuntime/src/lib/ps2_memory.cpp
-index 95f0c19..e6614a7 100644
+index 95f0c19..9d26d4b 100644
 --- a/ps2xRuntime/src/lib/ps2_memory.cpp
 +++ b/ps2xRuntime/src/lib/ps2_memory.cpp
 @@ -3,6 +3,9 @@
@@ -2177,7 +2177,7 @@ index 95f0c19..e6614a7 100644
  #include <cstring>
  #include <limits>
  #include <stdexcept>
-@@ -10,6 +13,89 @@
+@@ -10,6 +13,92 @@
  #include <string>
  #include <vector>
  
@@ -2223,6 +2223,9 @@ index 95f0c19..e6614a7 100644
 +    std::fprintf(stderr, "[PAL] #%u %s 0x%07x..0x%07x (%u qw)\n", seq, what, addr, addr + qwc * 16u, qwc);
 +}
 +
++// Defined in ps2_runtime.cpp (PS2X_WATCH debugging).
++void ps2xWatchDump(const char *why);
++
 +void ps2xDmaChainBegin()
 +{
 +    if (g_dmaChainTrack)
@@ -2267,7 +2270,7 @@ index 95f0c19..e6614a7 100644
  namespace
  {
      inline void inRange(uint32_t offset, size_t bytes, size_t regionSize, const char *op, uint32_t address)
-@@ -361,6 +447,7 @@ bool PS2Memory::initialize(size_t ramSize)
+@@ -361,6 +450,7 @@ bool PS2Memory::initialize(size_t ramSize)
  
          // Initialize GS registers
          memset(&gs_regs, 0, sizeof(gs_regs));
@@ -2275,7 +2278,7 @@ index 95f0c19..e6614a7 100644
          // memset zero-fills std::atomic<uint64_t>::csr's bytes, which is not itself
          // a guaranteed-valid atomic store; make the zero-initialization explicit.
          gs_regs.csr.store(0);
-@@ -1367,9 +1454,12 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
+@@ -1367,9 +1457,12 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
                      const bool tieEnabled = (chcr & (1u << 7)) != 0u;
                      const int kMaxChainTags = 4096;
                      std::vector<uint8_t> chainBuf;
@@ -2288,7 +2291,7 @@ index 95f0c19..e6614a7 100644
                          const uint64_t bytes64 = static_cast<uint64_t>(qwCount) * 16ull;
                          uint32_t bytes = (bytes64 > 0xFFFFFFFFull) ? 0xFFFFFFFFu : static_cast<uint32_t>(bytes64);
                          const bool scratch = isScratchpad(srcAddr);
-@@ -1397,6 +1487,8 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
+@@ -1397,6 +1490,8 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
                                  chunk = maxSz2 - src;
                              if (chunk == 0)
                                  break;
@@ -2297,7 +2300,7 @@ index 95f0c19..e6614a7 100644
                              chainBuf.insert(chainBuf.end(), base2 + src, base2 + src + chunk);
                              bytes -= chunk;
                              src += chunk;
-@@ -1567,6 +1659,7 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
+@@ -1567,6 +1662,7 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
  
                      if (!chainBuf.empty())
                      {
@@ -2305,7 +2308,7 @@ index 95f0c19..e6614a7 100644
                          PendingTransfer pt;
                          pt.fromScratchpad = false;
                          pt.srcAddr = 0;
-@@ -1629,8 +1722,143 @@ bool PS2Memory::tryProcessScratchpadDma(uint32_t channelBase, uint32_t chcr)
+@@ -1629,8 +1725,144 @@ bool PS2Memory::tryProcessScratchpadDma(uint32_t channelBase, uint32_t chcr)
          return false;
  
      const uint32_t mode = (chcr >> 2u) & 0x3u;
@@ -2376,6 +2379,7 @@ index 95f0c19..e6614a7 100644
 +            return true;
 +        };
 +
++        ps2xWatchDump("fromSPR destination chain");
 +        // A transfer left over from an earlier start (QWC != 0) finishes before the next tag is read.
 +        bool ok = copyOut(m_ioRegisters[channelBase + 0x20u] & 0xFFFFu);
 +        bool done = !ok;
@@ -2449,7 +2453,7 @@ index 95f0c19..e6614a7 100644
      if (mode != 0u)
          return false;
  
-@@ -2301,6 +2529,63 @@ void PS2Memory::submitGifPacket(GifPathId pathId, const uint8_t *data, uint32_t
+@@ -2301,6 +2533,63 @@ void PS2Memory::submitGifPacket(GifPathId pathId, const uint8_t *data, uint32_t
      if (!data || sizeBytes < 16)
          return;
  
@@ -2544,7 +2548,7 @@ index 8590f14..657db23 100644
      data[0] = 0x01;
      data[1] = kPadAnalogMarker;
 diff --git a/ps2xRuntime/src/lib/ps2_runtime.cpp b/ps2xRuntime/src/lib/ps2_runtime.cpp
-index e60e0ba..07176dd 100644
+index e60e0ba..df924bb 100644
 --- a/ps2xRuntime/src/lib/ps2_runtime.cpp
 +++ b/ps2xRuntime/src/lib/ps2_runtime.cpp
 @@ -1,4 +1,5 @@
@@ -2618,7 +2622,111 @@ index e60e0ba..07176dd 100644
  }
  
  uint32_t PS2Runtime::guestCalloc(uint32_t count, uint32_t size, uint32_t alignment)
-@@ -2547,6 +2564,9 @@ void PS2Runtime::run()
+@@ -2184,6 +2201,79 @@ __m128i PS2Runtime::Load128(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr)
+     }
+ }
+ 
++// PS2X_WATCH=<addr>,<bytes>[,<seconds>] (debugging only): remember the last 256 slow-path guest stores
++// (scratchpad, I/O, VU memory) into the range made after <seconds>, with the last guest PC the code recorded
++// and $ra. ps2xWatchDump() prints them; the fromSPR destination chain calls it, so the dump shows which code
++// last wrote the data that DMA copies out.
++namespace
++{
++    struct WatchEntry
++    {
++        uint32_t vaddr, size, pc, ra;
++        float f[4];
++    };
++    struct Watch
++    {
++        bool on = false;
++        uint32_t base = 0, bytes = 0;
++        double after = 0.0;
++        std::chrono::steady_clock::time_point origin = std::chrono::steady_clock::now();
++        WatchEntry ring[256]{};
++        uint32_t next = 0;
++        uint32_t dumps = 0;
++    };
++    Watch &watchState()
++    {
++        static Watch w = []
++        {
++            Watch r;
++            if (const char *e = std::getenv("PS2X_WATCH"))
++            {
++                r.on = true;
++                char *end = nullptr;
++                r.base = static_cast<uint32_t>(std::strtoul(e, &end, 0));
++                r.bytes = (end && *end == ',') ? static_cast<uint32_t>(std::strtoul(end + 1, &end, 0)) : 16u;
++                r.after = (end && *end == ',') ? std::atof(end + 1) : 0.0;
++            }
++            return r;
++        }();
++        return w;
++    }
++}
++
++static void ps2xWatchStore(const R5900Context *ctx, uint32_t vaddr, uint32_t size, uint64_t lo, uint64_t hi)
++{
++    Watch &w = watchState();
++    if (!w.on || vaddr + size <= w.base || vaddr >= w.base + w.bytes)
++        return;
++    if (std::chrono::duration<double>(std::chrono::steady_clock::now() - w.origin).count() < w.after)
++        return;
++    WatchEntry &e = w.ring[w.next++ % 256u];
++    e.vaddr = vaddr;
++    e.size = size;
++    e.pc = ctx ? ctx->pc : 0u;
++    e.ra = ctx ? static_cast<uint32_t>(_mm_cvtsi128_si32(ctx->r[31])) : 0u;
++    const uint64_t parts[2] = {lo, hi};
++    std::memcpy(e.f, parts, sizeof(e.f));
++}
++
++void ps2xWatchDump(const char *why)
++{
++    Watch &w = watchState();
++    if (!w.on || w.next == 0u || w.dumps >= 3u)
++        return;
++    ++w.dumps;
++    std::fprintf(stderr, "[WATCH] ---- %s: last stores into 0x%08x+0x%x ----\n", why, w.base, w.bytes);
++    const uint32_t count = std::min(w.next, 256u);
++    for (uint32_t k = w.next - count; k != w.next; ++k)
++    {
++        const WatchEntry &e = w.ring[k % 256u];
++        std::fprintf(stderr, "[WATCH] %08x <- %u  pc=%08x ra=%08x  %g %g %g %g\n", e.vaddr, e.size, e.pc, e.ra, e.f[0], e.f[1],
++                     e.f[2], e.f[3]);
++    }
++    w.next = 0;
++}
++
+ void PS2Runtime::Store8(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr, uint8_t value)
+ {
+     ps2TraceGuestWrite(rdram, vaddr, 1u, value, 0u, "WRITE8", ctx);
+@@ -2213,6 +2303,7 @@ void PS2Runtime::Store16(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr, uint
+ void PS2Runtime::Store32(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr, uint32_t value)
+ {
+     ps2TraceGuestWrite(rdram, vaddr, 4u, value, 0u, "WRITE32", ctx);
++    ps2xWatchStore(ctx, vaddr, 4u, value, 0u);
+     try
+     {
+         m_memory.write32(vaddr, value);
+@@ -2227,6 +2318,7 @@ void PS2Runtime::Store32(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr, uint
+ void PS2Runtime::Store64(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr, uint64_t value)
+ {
+     ps2TraceGuestWrite(rdram, vaddr, 8u, value, 0u, "WRITE64", ctx);
++    ps2xWatchStore(ctx, vaddr, 8u, value, 0u);
+     try
+     {
+         m_memory.write64(vaddr, value);
+@@ -2242,6 +2334,7 @@ void PS2Runtime::Store128(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr, __m
+     alignas(16) uint64_t _parts[2];
+     _mm_storeu_si128(reinterpret_cast<__m128i *>(_parts), value);
+     ps2TraceGuestWrite(rdram, vaddr, 16u, _parts[0], _parts[1], "WRITE128", ctx);
++    ps2xWatchStore(ctx, vaddr, 16u, _parts[0], _parts[1]);
+     try
+     {
+         m_memory.write128(vaddr, value);
+@@ -2547,6 +2640,9 @@ void PS2Runtime::run()
          ClearBackground(BLACK);
          const float srcWidth = static_cast<float>(std::max<uint32_t>(1u, presentWidth));
          const float srcHeight = static_cast<float>(std::max<uint32_t>(1u, presentHeight));
@@ -2628,7 +2736,7 @@ index e60e0ba..07176dd 100644
          const float screenWidth = static_cast<float>(GetScreenWidth());
          const float screenHeight = static_cast<float>(GetScreenHeight());
          const float scale = std::min(screenWidth / srcWidth, screenHeight / srcHeight);
-@@ -2559,6 +2579,7 @@ void PS2Runtime::run()
+@@ -2559,6 +2655,7 @@ void PS2Runtime::run()
              dstWidth,
              dstHeight};
          DrawTexturePro(frameTex, srcRect, dstRect, Vector2{0.0f, 0.0f}, 0.0f, WHITE);
@@ -2636,7 +2744,7 @@ index e60e0ba..07176dd 100644
          if (m_debugUiInitialized && m_debugUiDrawCallback)
          {
              m_debugUiDrawCallback(*this, m_debugUiUserData);
-@@ -2584,6 +2605,10 @@ void PS2Runtime::run()
+@@ -2584,6 +2681,10 @@ void PS2Runtime::run()
          m_debugUiShutdownCallback(*this, m_debugUiUserData);
          m_debugUiInitialized = false;
      }
