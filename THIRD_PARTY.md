@@ -21,4 +21,8 @@ ps2recomp's source (with our changes) besides our own files.
 | [rabbitizer](https://github.com/Decompollaborate/rabbitizer) | MIPS decoding | MIT |
 | [nlohmann/json](https://github.com/nlohmann/json) | ps2recomp tools | MIT |
 
+The launcher's background picture and icon (`launcher/background.jpg`, `launcher/GoW2Launcher.ico`) are God of War II
+artwork, © Sony Interactive Entertainment, taken from a fan wallpaper site (Wallpaper Abyss, image 82742). They are
+not covered by this project's license.
+
 AMD FidelityFX Super Resolution 1.0 (EASU and RCAS, MIT) is implemented in `port/src/video.cpp`.

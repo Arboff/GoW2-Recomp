@@ -48,10 +48,7 @@ Set-Content -Path (Join-Path $Stage "external\ps2recomp\.patched") -Value @(
     "with patches/ps2recomp already applied.")
 
 Write-Host "Building the launcher"
-$csc = Join-Path $env:windir "Microsoft.NET\Framework64\v4.0.30319\csc.exe"
-& $csc /nologo /target:winexe /platform:x64 /optimize+ "/out:$(Join-Path $Stage 'GoW2Launcher.exe')" `
-    /r:System.dll /r:System.Drawing.dll /r:System.Windows.Forms.dll (Join-Path $Root "launcher\GoW2Launcher.cs")
-if ($LASTEXITCODE -ne 0) { throw "The launcher did not compile" }
+& (Join-Path $PSScriptRoot "build-launcher.ps1") -Out (Join-Path $Stage "GoW2Launcher.exe")
 
 Write-Host "Checking the package"
 $ours = Get-ChildItem -Recurse -File -Force $Stage |
@@ -60,7 +57,8 @@ $badNames = Get-ChildItem -Recurse -File -Force $Stage | Where-Object {
     $_.Name -match '^(SCES|SCUS|SLES|SLUS|SCPS|SLPM)_' -or
     $_.Extension -match '^\.(iso|cue|chd|cso|elf|irx|img|toc|pak|pdb|obj|lib|dll)$'
 }
-$badOurs = $ours | Where-Object {
+$artwork = @("launcher\background.jpg") # the launcher's picture (see THIRD_PARTY.md)
+$badOurs = $ours | Where-Object { $artwork -notcontains $_.FullName.Substring($Stage.Length + 1) } | Where-Object {
     $_.Extension -match '^\.(bin|png|jpg|bmp|ini|log|dat|zip)$' -or
     $_.FullName.Substring($Stage.Length) -match '\\(install|build|generated|game|dist)\\'
 }

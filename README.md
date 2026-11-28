@@ -23,12 +23,14 @@ FSR 1 upscaling).
    Tools](https://aka.ms/vs/17/release/vs_BuildTools.exe) with **Desktop
    development with C++** (keep *C++ CMake tools for Windows* ticked), and
    [Git](https://git-scm.com/download/win).
-3. Run **`GoW2Launcher.exe`**, choose your God of War II disc image (PAL,
-   SCES-54206), and press **Install**. The first time downloads about 1.2 GB of
+3. Run **`GoW2Launcher.exe`** and choose your God of War II disc image (PAL,
+   SCES-54206); the launcher checks it straight away. Press **Install**. The first time downloads about 1.2 GB of
    libraries and builds the game on your PC (15-40 minutes, about 4 GB of disk
    space).
 4. Press **Play**. Settings (resolution, frame rate, frame generation,
-   upscaling, controls) are on the launcher's Settings tab.
+   upscaling, controls) are on the launcher's Settings page. Installing also
+   puts a **God of War II** shortcut on your desktop that starts the game
+   directly with those settings (switch it off on the Home page).
 
 No ready-made game program is offered: it would contain the game's own code, so
 your PC builds it from your disc. The launcher isn't code-signed, so Windows may
@@ -61,8 +63,8 @@ level has been tested.
   through SDL3 (rumble, lightbar), plus a rebindable keyboard.
 - **Presentation**: 4:3 / stretch / integer scaling, FSR 1 (EASU + RCAS),
   borderless fullscreen.
-- **Launcher**: checks the build tools, installs from your disc, edits the
-  settings and starts the game.
+- **Launcher**: checks your disc and the build tools, installs from your
+  disc, edits the settings, adds a desktop shortcut and starts the game.
 - **GPU renderer** (default): the PS2's graphics chip emulated in Vulkan
   compute with [paraLLEl-GS](https://github.com/Arntzen-Software/parallel-gs).
   It plays the intro and the first level's combat correctly; the software
@@ -212,14 +214,14 @@ The launcher edits these; you can also edit the file while the game is closed.
 ## Layout
 
 ```
-launcher/    GoW2Launcher: setup, settings, play (C#, built with Windows' compiler)
+launcher/    GoW2Launcher: disc check, setup, settings, shortcut, play (C#, Windows' compiler)
 common/      ISO9660 reader, dump fingerprints, settings (shared)
 installer/   gow2-setup: BYOI verification + extraction
 port/        the game executable: input, presentation, entry point
 config/      ps2recomp config template per supported release
 patches/     ps2recomp changes: host hooks + runtime fixes (meant to go upstream)
 docs/        ROADMAP.md (status, bring-up log, debug switches), RESEARCH.md
-scripts/     build.ps1 (build from your disc), make-release.ps1 (release package)
+scripts/     build.ps1 (build from your disc), build-launcher.ps1, make-release.ps1 (release package)
 tools/debug/ RAM-dump and UI-script analysis helpers (Python)
 tools/pgs_probe/  GPU renderer: how to fetch paraLLEl-GS, and a GPU check
 external/    ps2recomp (git submodule)
