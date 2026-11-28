@@ -222,9 +222,11 @@ with its send words), `PS2X_IOMAN_LOG`, `PS2X_CDVD_LOG` (`=all`),
 `PS2X_IRQ_LOG`, `PS2X_GUEST_MALLOC_LOG`, `GOW2_WATCH` (memory write
 watchpoint; with a match word, `GOW2_WATCH_HISTORY=<n>` prints the last n
 writes with guest pc and registers), `GOW2_GPU_LOG` (GPU renderer GIF-path
-checks), `GOW2_PROFILE` (sampling
+checks), `GOW2_FRAMELOG` (frame times), `GOW2_PROFILE` (sampling
 profiler), `PS2X_GS_THREADS=1` (serial GS rasterization), `PS2X_GS_ASYNC=0`
-(draw on the EE thread).
+(draw on the EE thread), `PS2X_MTVU=0` (VIF1, VU1 and the GIF on the EE
+thread), `PS2X_MTVU_LOG=1` (every few seconds: graphics-thread load and where
+the EE thread waited for it).
 
 Rendering/VU debugging (all write next to the executable):
 - `PS2X_GS_TRACE=<s>,<n>` logs every GS primitive (full state and
@@ -388,6 +390,84 @@ uses about 1.2 of 24 threads. Game thread, `GOW2_PROFILE=150,40`:
 
 Next: a faster UNPACK, then VU1 + VIF1 on their own thread, then the GPU
 renderer's CPU work on another.
+
+## Target: solid 60 in gameplay (set 2026-11-28)
+
+Judge it on every frame, not averages: `GOW2_FRAMELOG=<file>` records each
+game frame's time, and `tools/debug/framestats.py` reports percentiles, the
+worst frames and how many miss 16.7 ms.
+
+- Baseline, GPU renderer, two minutes of first-level combat: median 46.4 ms,
+  99th percentile 54.0, worst 59.4; every frame misses 16.7 ms. No large
+  spikes during gameplay yet; the problem is the steady cost.
+- A fast VIF1 UNPACK path (no mask, no ROW add, CL >= WL) cut the still
+  combat-tutorial scene from 45.9-46.4 ms to 38.9-40.4 ms (one other fast run
+  read 50.7 and is treated as an outlier). `PS2X_VIF_SLOW_UNPACK=1` turns it
+  off. Compare runs on a still scene: the game advances per frame, so a faster
+  build reaches different scenes by the same wall-clock time.
+- Remaining main-thread costs in combat: VU1 and XGKICK into paraLLEl-GS
+  (~46% inclusive, paraLLEl-GS itself ~12%), the DMA chain copy (~7%), and
+  scheduler checkpoints and EE timers (~9%). Next: VU1 + VIF1 on their own
+  thread, then paraLLEl-GS on another; then those two costs and a release
+  (LTO) build.
+
+### Graphics thread (MTVU)
+
+VIF1 unpacking, VU1 and the GIF paths (with the GPU renderer's CPU work) run
+on their own thread (`ps2_graphics_thread.cpp`; `PS2X_MTVU=0` turns it off).
+
+- A DMA kick copies the chain or the source range, queues it and reports the
+  channel done at once, so the guest may reuse its buffers. VIF0 stays on the
+  EE thread. The queue is limited to 8 kicks or 64 MB.
+- The EE waits for the thread only where both touch the same state: VU1 memory
+  access, VIF1 register writes, `GIF_CTRL` reset, direct VIF1/GIF input, the
+  GS library calls that draw or read back (`sceGsSyncPath`,
+  `sceGsExecStoreImage`, register pairs, clears) and memory reset.
+  `sceGsSyncPath(1)` reports VIF1 busy while work is queued.
+- With the VU0 FBRST D/T break bits set, kicks run on the EE thread, so a VU1
+  break can still be reported in VPU_STAT. The VIF1 trace and history dumps
+  also keep graphics on the EE thread.
+- SIGNAL/FINISH from the thread reach the guest through the scheduler's event
+  queue. GoW2 sends two chains per frame: a small one it waits for at once
+  (`0x14E350`, about 0.3 ms) and the frame itself (`0x14DDC8`, about 25 ms of
+  VIF1/VU1/GIF work in combat), whose FINISH it only waits for at the start of
+  the next frame (`0x186C00`). So game logic for the next frame runs while
+  this one is drawn.
+- Interrupts posted by the thread arrive at arbitrary points, which exposed a
+  ps2recomp bug. `dispatchGuestBranch` took a callee that left `ctx->pc` at
+  the call target for one that returned without setting it. But a recursive
+  call paused just before entering the same function again leaves exactly
+  that address. The caller then ran on with the inner stack frame. In GoW2's
+  nested UI movies (`0x154408` <-> `0x1549C8`) the epilogue loaded a zero
+  return address and the main thread exited, so the picture froze. The
+  runtime now counts scheduler pauses and treats a call in which one happened
+  as paused (regression test in `ps2_runtime_expansion_tests.cpp`).
+
+**With the graphics thread** (2026-11-28, GPU renderer, dev build; one run
+each, same fight but not the same moment, so approximate):
+
+- Combat after the tutorial, 28 s: without it median 38.2 ms (26 fps, no frame
+  under 33.3 ms); with it median 33.5 ms, mostly a steady 30 fps, about 5% of
+  frames at 50 ms.
+- A 100 s combat stretch with it averaged 30.6 ms; lighter moments run at
+  60 fps. No crashes or stuck GS interrupts in the 215 s run after the pause
+  fix. The EE never had to wait for the thread (`PS2X_MTVU_LOG`).
+- Frame times snap to 16.7 or 33.3 ms. The game's pacing (`0x186B30`) only
+  adds its own wait for the next vblank when bit 2 of `[0x2D7A70]` is clear,
+  and it read 5 (set). The likely cause is the runtime, **not yet verified**:
+  while the game spins waiting for FINISH, emulated time runs ahead, the
+  scheduler sleeps until the next vblank, and the delayed GS interrupt poll
+  can't run until then. Changing it would raise the raw frame rate in combat
+  but make frames uneven; a steady 30 suits frame generation.
+
+**Game speed at 60.** GoW2 computes its time step at `0x189ED8` as the larger
+of the vblank count and the timer-measured time, both in 50 Hz frames
+(timer ticks / 115.2, clamped to 1..4 frames), divided by 50. Each step is
+therefore at least 20 ms, so at a true 60 fps it would run 20% fast. A 60 Hz
+patch must change 115.2 to 96.0 (`0x189FD8`) and 50.0 to 60.0 (`0x18A030`),
+then check cutscenes and audio sync. (At today's frame rates the game
+probably runs in slow motion: the vblank counter ticks once per game frame.
+Not verified.)
 
 ## Audio (later priority)
 

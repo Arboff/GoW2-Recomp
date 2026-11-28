@@ -1033,10 +1033,18 @@ index 509fd07..dd8d1b8 100644
      }
  
 diff --git a/ps2xRuntime/CMakeLists.txt b/ps2xRuntime/CMakeLists.txt
-index 1d95b1f..b6edfc5 100644
+index 1d95b1f..97d6788 100644
 --- a/ps2xRuntime/CMakeLists.txt
 +++ b/ps2xRuntime/CMakeLists.txt
-@@ -395,7 +395,9 @@ add_library(ps2_runtime STATIC
+@@ -386,6 +386,7 @@ add_library(ps2_runtime STATIC
+     src/lib/gs/gs_cpu_backend.cpp
+     src/lib/ps2_iop_host.cpp
+     src/lib/ps2_memory.cpp
++    src/lib/ps2_graphics_thread.cpp
+     src/lib/ps2_ipu.cpp
+     src/lib/ps2_pad.cpp
+     src/lib/ps2_rom_device.cpp
+@@ -395,7 +396,9 @@ add_library(ps2_runtime STATIC
      src/lib/vu/ps2_vu1_core.cpp
      src/lib/vu/ps2_vu1_upper.cpp
      src/lib/vu/ps2_vu1_lower.cpp
@@ -1135,7 +1143,7 @@ index 0000000..b7560dc
 +    std::atomic<const R5900Context *> &liveEeContext();
 +}
 diff --git a/ps2xRuntime/include/ps2_runtime.h b/ps2xRuntime/include/ps2_runtime.h
-index 06d1dc1..eec9d2d 100644
+index 06d1dc1..2ee2ef6 100644
 --- a/ps2xRuntime/include/ps2_runtime.h
 +++ b/ps2xRuntime/include/ps2_runtime.h
 @@ -384,6 +384,10 @@ public:
@@ -1149,7 +1157,16 @@ index 06d1dc1..eec9d2d 100644
      uint32_t reserveAsyncCallbackStack(uint32_t size, uint32_t alignment = 16u);
      // Keeps async callback stacks out of [base, end), e.g. a main-thread stack placed at the top of RAM.
      void excludeAsyncCallbackStackRange(uint32_t base, uint32_t end);
-@@ -516,8 +520,8 @@ private:
+@@ -460,6 +464,8 @@ public:
+     inline const PS2Vfs &vfs() const { return m_vfs; }
+ 
+ private:
++    // Starts or resumes VU1 for a VIF1 MSCAL/MSCNT, on the EE thread or the graphics thread.
++    void runVu1ForVif1(const std::function<void()> &run);
+     struct GuestHeapBlock
+     {
+         uint32_t addr = 0;
+@@ -516,8 +522,8 @@ private:
      uint32_t m_guestHeapLimit = PS2_RAM_SIZE;
      uint32_t m_guestHeapSuggestedBase = 0x00100000u;
      bool m_guestHeapConfigured = false;
@@ -1385,7 +1402,7 @@ index 65be538..011ae83 100644
  // Additional VU0 operations
  #define PS2_VSQRT(x) sqrtf(x)
 diff --git a/ps2xRuntime/include/runtime/ee_scheduler.h b/ps2xRuntime/include/runtime/ee_scheduler.h
-index cfacd16..d0a66cb 100644
+index cfacd16..4e9b935 100644
 --- a/ps2xRuntime/include/runtime/ee_scheduler.h
 +++ b/ps2xRuntime/include/runtime/ee_scheduler.h
 @@ -233,7 +233,8 @@ enum class EeEventType : uint8_t
@@ -1398,6 +1415,25 @@ index cfacd16..d0a66cb 100644
      ExternalWake,
      Alarm,
  };
+@@ -283,6 +284,9 @@ public:
+     void requestStop();
+     void postEvent(EeEvent event);
+     [[nodiscard]] bool checkpointDue(uint32_t cycles = kGeneratedCheckpointCycles) noexcept;
++    // How often checkpointDue has asked guest code to pause. dispatchGuestBranch compares it around a call to
++    // tell a callee that paused from one that returned.
++    [[nodiscard]] uint64_t pauseCount() const noexcept { return m_pauseCount; }
+     // Advances EE time and runs the IOP up to it immediately.
+     void accountCycles(uint32_t cycles) noexcept;
+     [[nodiscard]] bool isExecutingGuest() const noexcept;
+@@ -433,6 +437,8 @@ private:
+     bool m_insideInterrupt = false;
+     uint32_t m_pendingEeTimerInterrupts = 0;
+     uint64_t m_eeCycle = 0;
++    uint64_t m_pauseCount = 0;
++    [[nodiscard]] bool checkpointRequired(uint32_t cycles) noexcept;
+     uint64_t m_iopPendingEeCycles = 0;
+     uint64_t m_sliceEndCycle = kDefaultTimeSliceCycles;
+     std::thread::id m_executorThread{};
 diff --git a/ps2xRuntime/include/runtime/gs/gs_backend.h b/ps2xRuntime/include/runtime/gs/gs_backend.h
 index 3f00d01..7cefb9a 100644
 --- a/ps2xRuntime/include/runtime/gs/gs_backend.h
@@ -1572,6 +1608,101 @@ index 2012083..0d02d58 100644
  
      static bool isImagePacket(const uint8_t *data, uint32_t sizeBytes);
      static uint8_t pathPriority(GifPathId id);
+diff --git a/ps2xRuntime/include/runtime/ps2_graphics_thread.h b/ps2xRuntime/include/runtime/ps2_graphics_thread.h
+new file mode 100644
+index 0000000..4f6374b
+--- /dev/null
++++ b/ps2xRuntime/include/runtime/ps2_graphics_thread.h
+@@ -0,0 +1,89 @@
++#ifndef PS2_GRAPHICS_THREAD_H
++#define PS2_GRAPHICS_THREAD_H
++
++#include <atomic>
++#include <chrono>
++#include <condition_variable>
++#include <cstddef>
++#include <cstdint>
++#include <deque>
++#include <functional>
++#include <mutex>
++#include <thread>
++
++// One host thread that runs queued graphics work (VIF1 unpacking, VU1, GIF transfers) in submission order,
++// so the EE thread can carry on with game logic while the previous frame is drawn.
++//
++// submit() and waitIdle() are meant for the threads that feed the work (the EE thread). Both are no-ops or
++// run-in-place safe when called from the graphics thread itself.
++class Ps2GraphicsThread
++{
++public:
++    Ps2GraphicsThread() = default;
++    ~Ps2GraphicsThread();
++
++    Ps2GraphicsThread(const Ps2GraphicsThread &) = delete;
++    Ps2GraphicsThread &operator=(const Ps2GraphicsThread &) = delete;
++
++    void start();
++    // Runs everything still queued, then joins the thread.
++    void stop();
++    bool running() const { return m_running.load(std::memory_order_acquire); }
++    bool onThread() const;
++
++    // Queues a job. `bytes` is the data it holds: submit() waits while too much is already queued.
++    void submit(std::function<void()> job, size_t bytes);
++    // Returns once every submitted job has run. `reason` names the caller in the PS2X_MTVU_LOG report.
++    void waitIdle(const char *reason)
++    {
++        if (busy() && !onThread())
++            waitSlow(reason);
++    }
++    bool busy() const
++    {
++        return m_completed.load(std::memory_order_acquire) != m_submitted.load(std::memory_order_acquire);
++    }
++
++    static constexpr size_t kMaxQueuedJobs = 8u;
++    static constexpr size_t kMaxQueuedBytes = 64u << 20;
++
++private:
++    struct Item
++    {
++        std::function<void()> job;
++        size_t bytes = 0u;
++    };
++    struct WaitStat
++    {
++        const char *reason = nullptr;
++        uint32_t count = 0u;
++        double ms = 0.0;
++    };
++
++    void run();
++    void waitSlow(const char *reason);
++    void noteWait(const char *reason, std::chrono::steady_clock::time_point since); // m_mutex held
++    void report();                                                                 // m_mutex held
++
++    std::thread m_thread;
++    std::mutex m_mutex;
++    std::condition_variable m_workCv;     // the graphics thread waits here for jobs
++    std::condition_variable m_progressCv; // feeders wait here for jobs to finish
++    std::deque<Item> m_queue;
++    size_t m_queuedBytes = 0u;
++    bool m_stop = false;
++    std::atomic<bool> m_running{false};
++    std::atomic<uint64_t> m_submitted{0u};
++    std::atomic<uint64_t> m_completed{0u};
++
++    // PS2X_MTVU_LOG=1: every few seconds, print the jobs run, the graphics thread's busy time, and where the
++    // feeding thread had to wait.
++    bool m_log = false;
++    std::chrono::steady_clock::time_point m_logStart{};
++    uint64_t m_logJobs = 0u;
++    double m_logBusyMs = 0.0;
++    static constexpr size_t kWaitStats = 12u;
++    WaitStat m_waitStats[kWaitStats];
++};
++
++#endif // PS2_GRAPHICS_THREAD_H
 diff --git a/ps2xRuntime/include/runtime/ps2_ipu.h b/ps2xRuntime/include/runtime/ps2_ipu.h
 index bfa385c..bae1c76 100644
 --- a/ps2xRuntime/include/runtime/ps2_ipu.h
@@ -1588,10 +1719,18 @@ index bfa385c..bae1c76 100644
      // Decoded data becomes visible after a hardware-like latency; games re-arm fromIPU expecting the IPU to lag.
      size_t outputBytes() const noexcept { return std::min(m_output.size(), m_releasedBytes); }
 diff --git a/ps2xRuntime/include/runtime/ps2_memory.h b/ps2xRuntime/include/runtime/ps2_memory.h
-index 09f3d9c..22b6f6a 100644
+index 09f3d9c..8e8ea59 100644
 --- a/ps2xRuntime/include/runtime/ps2_memory.h
 +++ b/ps2xRuntime/include/runtime/ps2_memory.h
-@@ -328,6 +328,8 @@ public:
+@@ -12,6 +12,7 @@
+ #include <mutex>
+ 
+ #include "gs/ps2_gif_arbiter.h"
++#include "ps2_graphics_thread.h"
+ #include "ps2_ipu.h"
+ #if defined(_MSC_VER)
+ #include <intrin.h>
+@@ -328,6 +329,8 @@ public:
      using GifPacketCallback = std::function<void(const uint8_t *, uint32_t)>;
      void setGifPacketCallback(GifPacketCallback cb) { m_gifPacketCallback = std::move(cb); }
      void setGifArbiter(GifArbiter *arbiter) { m_gifArbiter = arbiter; }
@@ -1600,14 +1739,56 @@ index 09f3d9c..22b6f6a 100644
  
      using Vu1MscalCallback = std::function<void(uint32_t startPC, uint32_t top, uint32_t itop)>;
      void setVu1MscalCallback(Vu1MscalCallback cb) { m_vu1MscalCallback = std::move(cb); }
-@@ -419,6 +421,7 @@ public:
+@@ -343,7 +346,21 @@ public:
+     uint8_t *getVU0Data() { return m_vu0Data; }
+     const uint8_t *getVU0Data() const { return m_vu0Data; }
+ 
+-    bool isPath3Masked() const { return m_path3Masked; }
++    bool isPath3Masked() const { return m_path3Masked.load(std::memory_order_relaxed); }
++
++    // The graphics thread: VIF1 data, VU1 and the GIF paths run there. A DMA kick copies its data, queues it
++    // and reports the channel done at once, so the guest may reuse its buffers.
++    void startGraphicsThread() { m_graphicsThread.start(); }
++    void stopGraphicsThread() { m_graphicsThread.stop(); }
++    bool graphicsThreadRunning() const { return m_graphicsThread.running(); }
++    bool onGraphicsThread() const { return m_graphicsThread.onThread(); }
++    bool graphicsBusy() const { return m_graphicsThread.busy(); }
++    // Waits until the graphics thread has run everything kicked so far. Call before the EE reads or writes
++    // anything that thread uses: VU1 memory, VIF1 registers, the GS drawing state. `reason` is for
++    // PS2X_MTVU_LOG.
++    void syncGraphics(const char *reason) const { m_graphicsThread.waitIdle(reason); }
++    // Asked at each kick; returning false runs that transfer on the kicking thread.
++    void setGraphicsAsyncAllowed(std::function<bool()> allowed) { m_graphicsAsyncAllowed = std::move(allowed); }
+     void flushMaskedPath3Packets(bool drainImmediately = true);
+ 
+     void submitGifPacket(GifPathId pathId, const uint8_t *data, uint32_t sizeBytes, bool drainImmediately = true, bool path2DirectHl = false);
+@@ -418,7 +435,8 @@ public:
+     uint8_t *m_vu0Data = nullptr;
      uint8_t *m_vu1Code = nullptr;
      uint8_t *m_vu1Data = nullptr;
-     bool m_path3Masked = false;
+-    bool m_path3Masked = false;
++    std::atomic<bool> m_path3Masked{false}; // the EE reads it through GIF_STAT while VIF1 may change it
 +    bool m_rawGifStream = false;
      uint32_t m_vif1PendingPath2ImageQwc = 0u;
      bool m_vif1PendingPath2DirectHl = false;
      std::vector<std::vector<uint8_t>> m_path3MaskedFifo;
+@@ -430,6 +448,16 @@ public:
+         uint32_t qwc = 0;
+         std::vector<uint8_t> chainData;
+     };
++    // The data of one kick, owned, for the graphics thread.
++    struct GraphicsBatch
++    {
++        std::vector<std::vector<uint8_t>> gif;  // PATH3 packets
++        std::vector<std::vector<uint8_t>> vif1; // VIF1 stream pieces
++    };
++    void runGraphicsBatch(GraphicsBatch &batch);
++    mutable Ps2GraphicsThread m_graphicsThread;
++    std::function<bool()> m_graphicsAsyncAllowed;
++
+     std::vector<PendingTransfer> m_pendingGifTransfers;
+     std::vector<PendingTransfer> m_pendingVif0Transfers;
+     std::vector<PendingTransfer> m_pendingVif1Transfers;
 diff --git a/ps2xRuntime/include/runtime/ps2_vu1.h b/ps2xRuntime/include/runtime/ps2_vu1.h
 index 67c8184..858acff 100644
 --- a/ps2xRuntime/include/runtime/ps2_vu1.h
@@ -1766,7 +1947,7 @@ index 0000000..ac199c9
 +    std::unique_ptr<Impl> m_impl;
 +};
 diff --git a/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp b/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp
-index 2ded06e..918ad12 100644
+index 2ded06e..9ddf6db 100644
 --- a/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp
 +++ b/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp
 @@ -1,9 +1,12 @@
@@ -1800,7 +1981,22 @@ index 2ded06e..918ad12 100644
  
          if (context.pc == 0u)
          {
-@@ -423,8 +430,30 @@ void EeScheduler::flushIopCycles() noexcept
+@@ -362,6 +369,14 @@ void EeScheduler::postEvent(EeEvent event)
+ }
+ 
+ bool EeScheduler::checkpointDue(uint32_t cycles) noexcept
++{
++    const bool due = checkpointRequired(cycles);
++    if (due)
++        ++m_pauseCount;
++    return due;
++}
++
++bool EeScheduler::checkpointRequired(uint32_t cycles) noexcept
+ {
+     advanceGuestCycles(cycles);
+     if (m_iopPendingEeCycles >= kIopBatchEeCycles)
+@@ -423,8 +438,30 @@ void EeScheduler::flushIopCycles() noexcept
      {
          return;
      }
@@ -1832,7 +2028,7 @@ index 2ded06e..918ad12 100644
      m_runtime.advanceIopEeCycles(pending);
  }
  
-@@ -1284,10 +1313,19 @@ void EeScheduler::dispatchIrq(bool dmac, uint32_t cause)
+@@ -1284,10 +1321,19 @@ void EeScheduler::dispatchIrq(bool dmac, uint32_t cause)
  {
      assertExecutor();
      const uint32_t mask = dmac ? m_enabledDmacMask : m_enabledIntcMask;
@@ -1852,7 +2048,7 @@ index 2ded06e..918ad12 100644
      const auto &handlers = dmac ? m_dmacHandlers : m_intcHandlers;
      std::vector<EeIrqHandler> matching;
      for (const auto &[id, handler] : handlers)
-@@ -1893,6 +1931,42 @@ void EeScheduler::processDueDeadlines()
+@@ -1893,6 +1939,42 @@ void EeScheduler::processDueDeadlines()
      }
  }
  
@@ -1895,7 +2091,7 @@ index 2ded06e..918ad12 100644
  void EeScheduler::processEvent(const EeEvent &event)
  {
      switch (event.type)
-@@ -1935,14 +2009,25 @@ void EeScheduler::processEvent(const EeEvent &event)
+@@ -1935,14 +2017,25 @@ void EeScheduler::processEvent(const EeEvent &event)
              queueInvocation(std::move(invocation));
          }
          dispatchIrq(false, 2u);
@@ -1993,6 +2189,71 @@ index 25cd85d..ecfb45f 100644
      void sceCdNcmdDiskReady(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime);
      void sceCdPause(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime);
      void sceCdPosToInt(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime);
+diff --git a/ps2xRuntime/src/lib/Kernel/Stubs/GS.cpp b/ps2xRuntime/src/lib/Kernel/Stubs/GS.cpp
+index f5caf9d..33441aa 100644
+--- a/ps2xRuntime/src/lib/Kernel/Stubs/GS.cpp
++++ b/ps2xRuntime/src/lib/Kernel/Stubs/GS.cpp
+@@ -135,6 +135,7 @@ namespace ps2_stubs
+             {
+                 return;
+             }
++            runtime->memory().syncGraphics("GS clear packet");
+ 
+             runtime->gs().writeRegister(static_cast<uint8_t>(clear.testa.reg & 0xFFu), clear.testa.value);
+             runtime->gs().writeRegister(static_cast<uint8_t>(clear.prim.reg & 0xFFu), clear.prim.value);
+@@ -795,6 +796,7 @@ namespace ps2_stubs
+         mem.writeIORegister(GIF_CHANNEL + 0x00u, CHCR_STR_MODE0);
+         mem.processPendingTransfers();
+ 
++        mem.syncGraphics("sceGsExecStoreImage");
+         ps2TraceGuestRangeWrite(rdram, dstAddr, totalImageBytes, "sceGsExecStoreImage", ctx);
+         runtime->gs().consumeLocalToHostBytes(dst, totalImageBytes);
+         runtime->guestFree(pktAddr);
+@@ -1229,6 +1231,7 @@ namespace ps2_stubs
+             if (sendsClear && hasSeededGsClearPacket(db.clear0))
+             {
+                 const uint32_t clearContext = static_cast<uint32_t>((db.clear0.prim.value >> 9) & 0x1u);
++                runtime->memory().syncGraphics("GS clear");
+                 runtime->gs().clearFramebufferContext(clearContext, static_cast<uint32_t>(db.clear0.rgbaq.value));
+             }
+             if (sendsClear)
+@@ -1241,6 +1244,7 @@ namespace ps2_stubs
+             if (sendsClear && hasSeededGsClearPacket(db.clear1))
+             {
+                 const uint32_t clearContext = static_cast<uint32_t>((db.clear1.prim.value >> 9) & 0x1u);
++                runtime->memory().syncGraphics("GS clear");
+                 runtime->gs().clearFramebufferContext(clearContext, static_cast<uint32_t>(db.clear1.rgbaq.value));
+             }
+             if (sendsClear)
+@@ -1283,6 +1287,7 @@ namespace ps2_stubs
+         if (mode == 0)
+         {
+             mem.processPendingTransfers();
++            mem.syncGraphics("sceGsSyncPath");
+ 
+             uint32_t count = 0;
+             constexpr uint32_t kTimeout = 0x1000000;
+@@ -1327,7 +1332,7 @@ namespace ps2_stubs
+         }
+         else
+         {
+-            uint32_t result = 0;
++            uint32_t result = mem.graphicsBusy() ? 1u : 0u; // queued VIF1 work counts as VIF1 busy
+ 
+             if ((mem.readIORegister(0x10009000) & 0x100) != 0)
+                 result |= 1;
+diff --git a/ps2xRuntime/src/lib/Kernel/Stubs/Helpers/Support.h b/ps2xRuntime/src/lib/Kernel/Stubs/Helpers/Support.h
+index 6eaafc7..55f38ed 100644
+--- a/ps2xRuntime/src/lib/Kernel/Stubs/Helpers/Support.h
++++ b/ps2xRuntime/src/lib/Kernel/Stubs/Helpers/Support.h
+@@ -1979,6 +1979,7 @@ namespace
+     {
+         if (!runtime || !pairs || !runtime->syncCoreSubsystems())
+             return;
++        runtime->memory().syncGraphics("GS register pairs");
+         for (size_t i = 0; i < pairCount; ++i)
+         {
+             runtime->gs().writeRegister(static_cast<uint8_t>(pairs[i].reg & 0xFFu), pairs[i].value);
 diff --git a/ps2xRuntime/src/lib/Kernel/Stubs/IPU.cpp b/ps2xRuntime/src/lib/Kernel/Stubs/IPU.cpp
 index e851bd2..cb746cf 100644
 --- a/ps2xRuntime/src/lib/Kernel/Stubs/IPU.cpp
@@ -3397,6 +3658,187 @@ index ec69e25..c11e71d 100644
          {
              using Traits = PixelStorageTraits<psm>;
              constexpr Extent2D extent = Traits::PageExtent();
+diff --git a/ps2xRuntime/src/lib/ps2_graphics_thread.cpp b/ps2xRuntime/src/lib/ps2_graphics_thread.cpp
+new file mode 100644
+index 0000000..7d964db
+--- /dev/null
++++ b/ps2xRuntime/src/lib/ps2_graphics_thread.cpp
+@@ -0,0 +1,175 @@
++#include "runtime/ps2_graphics_thread.h"
++
++#include "ThreadNaming.h"
++
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <exception>
++#include <utility>
++
++namespace
++{
++    thread_local const Ps2GraphicsThread *t_graphicsThread = nullptr;
++}
++
++Ps2GraphicsThread::~Ps2GraphicsThread()
++{
++    stop();
++}
++
++void Ps2GraphicsThread::start()
++{
++    if (running())
++        return;
++    {
++        std::lock_guard<std::mutex> lock(m_mutex);
++        m_stop = false;
++        const char *log = std::getenv("PS2X_MTVU_LOG");
++        m_log = log && std::strcmp(log, "0") != 0;
++        m_logStart = std::chrono::steady_clock::now();
++    }
++    m_thread = std::thread([this]
++                           { run(); });
++    m_running.store(true, std::memory_order_release);
++}
++
++void Ps2GraphicsThread::stop()
++{
++    if (!m_thread.joinable())
++        return;
++    {
++        std::lock_guard<std::mutex> lock(m_mutex);
++        m_stop = true;
++    }
++    m_workCv.notify_all();
++    m_thread.join();
++    m_running.store(false, std::memory_order_release);
++}
++
++bool Ps2GraphicsThread::onThread() const
++{
++    return t_graphicsThread == this;
++}
++
++void Ps2GraphicsThread::submit(std::function<void()> job, size_t bytes)
++{
++    if (!running() || onThread())
++    {
++        job();
++        return;
++    }
++    {
++        std::unique_lock<std::mutex> lock(m_mutex);
++        // Bound how far the feeder can run ahead. A single job larger than the limit still goes through.
++        auto hasRoom = [this, bytes]
++        {
++            return m_queue.empty() ||
++                   (m_queue.size() < kMaxQueuedJobs && m_queuedBytes + bytes <= kMaxQueuedBytes);
++        };
++        if (!hasRoom())
++        {
++            const auto since = std::chrono::steady_clock::now();
++            m_progressCv.wait(lock, hasRoom);
++            noteWait("queue full", since);
++        }
++        m_queue.push_back(Item{std::move(job), bytes});
++        m_queuedBytes += bytes;
++        m_submitted.fetch_add(1u, std::memory_order_acq_rel);
++    }
++    m_workCv.notify_one();
++}
++
++void Ps2GraphicsThread::waitSlow(const char *reason)
++{
++    std::unique_lock<std::mutex> lock(m_mutex);
++    const auto since = std::chrono::steady_clock::now();
++    m_progressCv.wait(lock, [this]
++                      { return !busy(); });
++    noteWait(reason, since);
++}
++
++void Ps2GraphicsThread::noteWait(const char *reason, std::chrono::steady_clock::time_point since)
++{
++    if (!m_log)
++        return;
++    const char *name = reason ? reason : "?";
++    for (WaitStat &stat : m_waitStats)
++    {
++        if (stat.reason == nullptr)
++            stat.reason = name;
++        if (std::strcmp(stat.reason, name) == 0)
++        {
++            ++stat.count;
++            stat.ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - since).count();
++            return;
++        }
++    }
++}
++
++void Ps2GraphicsThread::report()
++{
++    const auto now = std::chrono::steady_clock::now();
++    const double seconds = std::chrono::duration<double>(now - m_logStart).count();
++    if (seconds < 5.0)
++        return;
++    std::fprintf(stderr, "[mtvu] %.1f s: %llu jobs, graphics thread busy %.0f%%; waits:", seconds,
++                 static_cast<unsigned long long>(m_logJobs), m_logBusyMs / (seconds * 10.0));
++    for (WaitStat &stat : m_waitStats)
++    {
++        if (stat.reason)
++            std::fprintf(stderr, " [%s x%u %.1f ms]", stat.reason, stat.count, stat.ms);
++        stat = WaitStat{};
++    }
++    std::fprintf(stderr, "\n");
++    m_logStart = now;
++    m_logJobs = 0u;
++    m_logBusyMs = 0.0;
++}
++
++void Ps2GraphicsThread::run()
++{
++    t_graphicsThread = this;
++    ThreadNaming::SetCurrentThreadName("VUThread");
++
++    std::unique_lock<std::mutex> lock(m_mutex);
++    for (;;)
++    {
++        m_workCv.wait(lock, [this]
++                      { return m_stop || !m_queue.empty(); });
++        if (m_queue.empty())
++        {
++            if (m_stop)
++                break;
++            continue;
++        }
++
++        Item item = std::move(m_queue.front());
++        m_queue.pop_front();
++        const bool log = m_log;
++        lock.unlock();
++
++        const auto start = log ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
++        try
++        {
++            item.job();
++        }
++        catch (const std::exception &error)
++        {
++            std::fprintf(stderr, "[mtvu] graphics job failed: %s\n", error.what());
++        }
++        item.job = nullptr; // free the job's data before it counts as done
++
++        lock.lock();
++        m_queuedBytes -= item.bytes;
++        m_completed.fetch_add(1u, std::memory_order_acq_rel);
++        if (log)
++        {
++            ++m_logJobs;
++            m_logBusyMs += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
++            report();
++        }
++        m_progressCv.notify_all();
++    }
++    t_graphicsThread = nullptr;
++}
 diff --git a/ps2xRuntime/src/lib/ps2_host_hooks.cpp b/ps2xRuntime/src/lib/ps2_host_hooks.cpp
 new file mode 100644
 index 0000000..7c17370
@@ -3469,7 +3911,7 @@ index 238edd3..692e3c7 100644
  {
      m_inputSource = std::move(source);
 diff --git a/ps2xRuntime/src/lib/ps2_memory.cpp b/ps2xRuntime/src/lib/ps2_memory.cpp
-index 95f0c19..e4c669d 100644
+index 95f0c19..35bf4e5 100644
 --- a/ps2xRuntime/src/lib/ps2_memory.cpp
 +++ b/ps2xRuntime/src/lib/ps2_memory.cpp
 @@ -3,6 +3,9 @@
@@ -3575,7 +4017,23 @@ index 95f0c19..e4c669d 100644
  namespace
  {
      inline void inRange(uint32_t offset, size_t bytes, size_t regionSize, const char *op, uint32_t address)
-@@ -361,6 +450,7 @@ bool PS2Memory::initialize(size_t ramSize)
+@@ -249,6 +338,7 @@ PS2Memory::PS2Memory()
+ 
+ PS2Memory::~PS2Memory()
+ {
++    m_graphicsThread.stop();
+     if (m_rdram)
+     {
+         delete[] m_rdram;
+@@ -319,6 +409,7 @@ bool PS2Memory::initialize(size_t ramSize)
+         m_vu1Data = nullptr;
+     };
+ 
++    syncGraphics("memory init");
+     cleanup();
+     m_seenGifCopy = false;
+     m_dmaStartCount.store(0, std::memory_order_relaxed);
+@@ -361,6 +452,7 @@ bool PS2Memory::initialize(size_t ramSize)
  
          // Initialize GS registers
          memset(&gs_regs, 0, sizeof(gs_regs));
@@ -3583,7 +4041,36 @@ index 95f0c19..e4c669d 100644
          // memset zero-fills std::atomic<uint64_t>::csr's bytes, which is not itself
          // a guaranteed-valid atomic store; make the zero-initialization explicit.
          gs_regs.csr.store(0);
-@@ -1365,11 +1455,18 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
+@@ -571,9 +663,13 @@ const uint8_t *PS2Memory::mapVuMemory(uint32_t physAddr, uint32_t size, uint32_t
+     }
+     if (const uint8_t *ptr = mapRange(PS2_VU1_CODE_BASE, PS2_VU1_CODE_SIZE, m_vu1Code))
+     {
++        syncGraphics("VU1 micro memory");
+         return ptr;
+     }
+-    return mapRange(PS2_VU1_DATA_BASE, PS2_VU1_DATA_SIZE, m_vu1Data);
++    const uint8_t *ptr = mapRange(PS2_VU1_DATA_BASE, PS2_VU1_DATA_SIZE, m_vu1Data);
++    if (ptr)
++        syncGraphics("VU1 data memory");
++    return ptr;
+ }
+ 
+ uint32_t PS2Memory::translateAddress(uint32_t virtualAddress)
+@@ -1239,9 +1335,13 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
+ 
+     m_ioRegisters[address] = value;
+ 
++    if (address == 0x10003000u && (value & 0x1u) != 0u) // GIF_CTRL.RST
++        syncGraphics("GIF reset");
++
+     if (address >= 0x10003C00u && address < 0x10003E00u)
+     {
+         m_vifWriteCount.fetch_add(1, std::memory_order_relaxed);
++        syncGraphics("VIF1 register");
+ 
+         switch (address)
+         {
+@@ -1365,11 +1465,18 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
                      uint32_t asr1 = ps2DmacAddressToEe(m_ioRegisters[channelBase + 0x50]);
                      uint32_t asp = (chcr >> 4) & 0x3u;
                      const bool tieEnabled = (chcr & (1u << 7)) != 0u;
@@ -3603,7 +4090,7 @@ index 95f0c19..e4c669d 100644
                          const uint64_t bytes64 = static_cast<uint64_t>(qwCount) * 16ull;
                          uint32_t bytes = (bytes64 > 0xFFFFFFFFull) ? 0xFFFFFFFFu : static_cast<uint32_t>(bytes64);
                          const bool scratch = isScratchpad(srcAddr);
-@@ -1397,6 +1494,8 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
+@@ -1397,6 +1504,8 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
                                  chunk = maxSz2 - src;
                              if (chunk == 0)
                                  break;
@@ -3612,7 +4099,7 @@ index 95f0c19..e4c669d 100644
                              chainBuf.insert(chainBuf.end(), base2 + src, base2 + src + chunk);
                              bytes -= chunk;
                              src += chunk;
-@@ -1429,7 +1528,8 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
+@@ -1429,7 +1538,8 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
                      if (m_stalledDrainChannel == channelBase)
                          m_stalledDrainChannel = 0u;
  
@@ -3622,7 +4109,7 @@ index 95f0c19..e4c669d 100644
                      {
                          const uint32_t currentTagAddr = tagAddr;
                          const bool tagInSPR = isScratchpad(tagAddr);
-@@ -1553,7 +1653,17 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
+@@ -1553,7 +1663,17 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
                          if (irq && tieEnabled)
                              endChain = true;
                          if (endChain)
@@ -3640,7 +4127,7 @@ index 95f0c19..e4c669d 100644
                      }
  
                      if (stalled)
-@@ -1567,6 +1677,7 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
+@@ -1567,6 +1687,7 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
  
                      if (!chainBuf.empty())
                      {
@@ -3648,7 +4135,7 @@ index 95f0c19..e4c669d 100644
                          PendingTransfer pt;
                          pt.fromScratchpad = false;
                          pt.srcAddr = 0;
-@@ -1629,8 +1740,150 @@ bool PS2Memory::tryProcessScratchpadDma(uint32_t channelBase, uint32_t chcr)
+@@ -1629,8 +1750,150 @@ bool PS2Memory::tryProcessScratchpadDma(uint32_t channelBase, uint32_t chcr)
          return false;
  
      const uint32_t mode = (chcr >> 2u) & 0x3u;
@@ -3799,10 +4286,241 @@ index 95f0c19..e4c669d 100644
      if (mode != 0u)
          return false;
  
-@@ -2301,6 +2554,63 @@ void PS2Memory::submitGifPacket(GifPathId pathId, const uint8_t *data, uint32_t
+@@ -2032,67 +2295,73 @@ void PS2Memory::processPendingTransfers()
+         gifStat = (gifStat & ~kGifFqcMask) | (observedGifQwc << 24u);
+     }
+ 
+-    for (size_t idx = 0; idx < m_pendingGifTransfers.size(); ++idx)
++    // With the graphics thread, the kick's data is copied (chain data is already a copy and is moved) and
++    // queued; without it, it is processed here.
++    const bool async = m_graphicsThread.running() && !onGraphicsThread() &&
++                       (!m_graphicsAsyncAllowed || m_graphicsAsyncAllowed());
++    if (!async)
++        syncGraphics("synchronous kick");
++    GraphicsBatch batch;
++    size_t batchBytes = 0u;
++
++    // Hands a transfer's data to `consume` in pieces: a chain as the one buffer gathered at the kick (`owned`
++    // may be moved from), a normal-mode transfer as its source range, split where the address wraps.
++    auto forEachPiece = [&](PendingTransfer &p, uint32_t minBytes, auto &&consume)
+     {
+-        auto &p = m_pendingGifTransfers[idx];
+         if (!p.chainData.empty())
+         {
+-            m_seenGifCopy = true;
+-            m_gifCopyCount.fetch_add(1, std::memory_order_relaxed);
+-            submitGifPacket(GifPathId::Path3, p.chainData.data(), static_cast<uint32_t>(p.chainData.size()), false);
++            consume(p.chainData.data(), static_cast<uint32_t>(p.chainData.size()), &p.chainData);
++            return;
+         }
+-        else if (p.qwc > 0)
++        if (p.qwc == 0u)
++            return;
++        const uint64_t bytes64 = static_cast<uint64_t>(p.qwc) * 16ull;
++        uint32_t bytesLeft = (bytes64 > 0xFFFFFFFFull) ? 0xFFFFFFFFu : static_cast<uint32_t>(bytes64);
++        uint32_t srcPhys = 0;
++        try
+         {
+-            const uint64_t bytes64 = static_cast<uint64_t>(p.qwc) * 16ull;
+-            uint32_t sizeBytes = (bytes64 > 0xFFFFFFFFull) ? 0xFFFFFFFFu : static_cast<uint32_t>(bytes64);
+-            uint32_t srcPhys = 0;
+-            try
+-            {
+-                srcPhys = translateAddress(p.srcAddr);
+-            }
+-            catch (const std::exception &)
+-            {
+-                continue;
+-            }
+-            if (p.fromScratchpad)
+-            {
+-                uint32_t bytesLeft = sizeBytes;
+-                while (bytesLeft >= 16)
+-                {
+-                    if (srcPhys >= PS2_SCRATCHPAD_SIZE)
+-                        srcPhys = 0;
+-                    uint32_t chunk = bytesLeft;
+-                    if (srcPhys + chunk > PS2_SCRATCHPAD_SIZE)
+-                        chunk = PS2_SCRATCHPAD_SIZE - srcPhys;
+-                    if (chunk == 0)
+-                        break;
+-                    m_seenGifCopy = true;
+-                    m_gifCopyCount.fetch_add(1, std::memory_order_relaxed);
+-                    submitGifPacket(GifPathId::Path3, m_scratchpad + srcPhys, chunk, false);
+-                    bytesLeft -= chunk;
+-                    srcPhys += chunk;
+-                }
+-            }
+-            else
+-            {
+-                uint32_t bytesLeft = sizeBytes;
+-                while (bytesLeft >= 16)
+-                {
+-                    if (srcPhys >= PS2_RAM_SIZE)
+-                        srcPhys = 0;
+-                    uint32_t chunk = bytesLeft;
+-                    if (srcPhys + chunk > PS2_RAM_SIZE)
+-                        chunk = PS2_RAM_SIZE - srcPhys;
+-                    if (chunk == 0)
+-                        break;
+-                    m_seenGifCopy = true;
+-                    m_gifCopyCount.fetch_add(1, std::memory_order_relaxed);
+-                    submitGifPacket(GifPathId::Path3, m_rdram + srcPhys, chunk, false);
+-                    bytesLeft -= chunk;
+-                    srcPhys += chunk;
+-                }
+-            }
++            srcPhys = translateAddress(p.srcAddr);
++        }
++        catch (const std::exception &)
++        {
++            return;
+         }
++        const uint8_t *base = p.fromScratchpad ? m_scratchpad : m_rdram;
++        const uint32_t limit = p.fromScratchpad ? PS2_SCRATCHPAD_SIZE : PS2_RAM_SIZE;
++        while (bytesLeft >= minBytes)
++        {
++            if (srcPhys >= limit)
++                srcPhys = 0;
++            uint32_t chunk = bytesLeft;
++            if (srcPhys + chunk > limit)
++                chunk = limit - srcPhys;
++            if (chunk == 0)
++                break;
++            consume(base + srcPhys, chunk, static_cast<std::vector<uint8_t> *>(nullptr));
++            bytesLeft -= chunk;
++            srcPhys += chunk;
++        }
++    };
++    auto queuePiece = [&](std::vector<std::vector<uint8_t>> &queue, const uint8_t *data, uint32_t size,
++                          std::vector<uint8_t> *owned)
++    {
++        batchBytes += size;
++        if (owned)
++            queue.push_back(std::move(*owned));
++        else
++            queue.emplace_back(data, data + size);
++    };
++
++    for (auto &p : m_pendingGifTransfers)
++    {
++        forEachPiece(p, 16u, [&](const uint8_t *data, uint32_t size, std::vector<uint8_t> *owned)
++                     {
++                         m_seenGifCopy = true;
++                         m_gifCopyCount.fetch_add(1, std::memory_order_relaxed);
++                         if (async)
++                             queuePiece(batch.gif, data, size, owned);
++                         else
++                             submitGifPacket(GifPathId::Path3, data, size, false); });
+     }
+     m_pendingGifTransfers.clear();
+ 
+@@ -2157,63 +2426,28 @@ void PS2Memory::processPendingTransfers()
+     const bool hadVif1 = !m_pendingVif1Transfers.empty();
+     for (auto &p : m_pendingVif1Transfers)
+     {
+-        if (!p.chainData.empty())
+-        {
+-            processVIF1Data(p.chainData.data(), static_cast<uint32_t>(p.chainData.size()));
+-        }
+-        else if (p.qwc > 0)
+-        {
+-            uint32_t srcPhys = 0;
+-            const uint64_t bytes64 = static_cast<uint64_t>(p.qwc) * 16ull;
+-            uint32_t sizeBytes = (bytes64 > 0xFFFFFFFFull) ? 0xFFFFFFFFu : static_cast<uint32_t>(bytes64);
+-            try
+-            {
+-                srcPhys = translateAddress(p.srcAddr);
+-            }
+-            catch (const std::exception &)
+-            {
+-                continue;
+-            }
+-            if (p.fromScratchpad)
+-            {
+-                uint32_t bytesLeft = sizeBytes;
+-                while (bytesLeft > 0)
+-                {
+-                    if (srcPhys >= PS2_SCRATCHPAD_SIZE)
+-                        srcPhys = 0;
+-                    uint32_t chunk = bytesLeft;
+-                    if (srcPhys + chunk > PS2_SCRATCHPAD_SIZE)
+-                        chunk = PS2_SCRATCHPAD_SIZE - srcPhys;
+-                    if (chunk == 0)
+-                        break;
+-                    processVIF1Data(m_scratchpad + srcPhys, chunk);
+-                    bytesLeft -= chunk;
+-                    srcPhys += chunk;
+-                }
+-            }
+-            else
+-            {
+-                uint32_t bytesLeft = sizeBytes;
+-                while (bytesLeft > 0)
+-                {
+-                    if (srcPhys >= PS2_RAM_SIZE)
+-                        srcPhys = 0;
+-                    uint32_t chunk = bytesLeft;
+-                    if (srcPhys + chunk > PS2_RAM_SIZE)
+-                        chunk = PS2_RAM_SIZE - srcPhys;
+-                    if (chunk == 0)
+-                        break;
+-                    processVIF1Data(srcPhys, chunk);
+-                    bytesLeft -= chunk;
+-                    srcPhys += chunk;
+-                }
+-            }
+-        }
++        forEachPiece(p, 1u, [&](const uint8_t *data, uint32_t size, std::vector<uint8_t> *owned)
++                     {
++                         if (async)
++                             queuePiece(batch.vif1, data, size, owned);
++                         else
++                             processVIF1Data(data, size); });
+     }
+     m_pendingVif1Transfers.clear();
+ 
+-    if (m_gifArbiter)
++    if (async)
++    {
++        if (!batch.gif.empty() || !batch.vif1.empty())
++        {
++            m_graphicsThread.submit([this, work = std::move(batch)]() mutable
++                                    { runGraphicsBatch(work); },
++                                    batchBytes);
++        }
++    }
++    else if (m_gifArbiter)
++    {
+         m_gifArbiter->drain();
++    }
+ 
+     static constexpr uint32_t GIF_CHANNEL = 0x1000A000;
+     static constexpr uint32_t VIF0_CHANNEL = 0x10008000;
+@@ -2258,6 +2492,17 @@ void PS2Memory::processPendingTransfers()
+     }
+ }
+ 
++void PS2Memory::runGraphicsBatch(GraphicsBatch &batch)
++{
++    // The same order as a synchronous kick: PATH3 is queued first, then VIF1 (PATH1 and PATH2) drains as it goes.
++    for (const auto &packet : batch.gif)
++        submitGifPacket(GifPathId::Path3, packet.data(), static_cast<uint32_t>(packet.size()), false);
++    for (const auto &piece : batch.vif1)
++        processVIF1Data(piece.data(), static_cast<uint32_t>(piece.size()));
++    if (m_gifArbiter)
++        m_gifArbiter->drain();
++}
++
+ void PS2Memory::queueCompletedDmacCause(uint32_t cause)
+ {
+     std::lock_guard<std::mutex> lock(m_completedDmacMutex);
+@@ -2300,6 +2545,64 @@ void PS2Memory::submitGifPacket(GifPathId pathId, const uint8_t *data, uint32_t
+ {
      if (!data || sizeBytes < 16)
          return;
- 
++    syncGraphics("GIF packet");
++
 +    // PS2X_GIF_MAXQ_LOG=1 (debugging only): report packets that set Q to +-FLT_MAX (vertices with w = 0),
 +    // with the GIF path that carried them. Assumes the packet starts on a GIFtag.
 +    static const bool s_maxQLog = std::getenv("PS2X_GIF_MAXQ_LOG") != nullptr;
@@ -3859,25 +4577,24 @@ index 95f0c19..e4c669d 100644
 +                         m_rdram && data >= m_rdram && data < m_rdram + PS2_RAM_SIZE ? static_cast<unsigned long long>(data - m_rdram) : 0ull);
 +        }
 +    }
-+
+ 
      if (pathId == GifPathId::Path3)
      {
-         if (m_path3Masked)
-@@ -2360,7 +2670,7 @@ bool PS2Memory::tryProcessNativeGifImageUploadChain(GS &gs, uint32_t tadr, uint3
+@@ -2360,7 +2663,7 @@ bool PS2Memory::tryProcessNativeGifImageUploadChain(GS &gs, uint32_t tadr, uint3
      static constexpr uint32_t D_STAT = 0x1000E010u;
      static constexpr uint32_t D_CTRL = 0x1000E000u;
  
 -    if (!m_rdram || !m_gsVRAM || m_path3Masked)
-+    if (!m_rdram || !m_gsVRAM || m_path3Masked || gs.usesRawGif())
++    if (!m_rdram || !m_gsVRAM || m_path3Masked || gs.usesRawGif() || graphicsThreadRunning())
          return false;
      if (m_gifArbiter && !m_gifArbiter->empty())
          return false;
-@@ -2556,7 +2866,7 @@ bool PS2Memory::tryProcessNativeGifPackedChain(GS &gs, uint32_t tadr, uint32_t c
+@@ -2556,7 +2859,7 @@ bool PS2Memory::tryProcessNativeGifPackedChain(GS &gs, uint32_t tadr, uint32_t c
      static constexpr uint32_t D_STAT = 0x1000E010u;
      static constexpr uint32_t D_CTRL = 0x1000E000u;
  
 -    if (!m_rdram || !m_gsVRAM || m_path3Masked)
-+    if (!m_rdram || !m_gsVRAM || m_path3Masked || gs.usesRawGif())
++    if (!m_rdram || !m_gsVRAM || m_path3Masked || gs.usesRawGif() || graphicsThreadRunning())
          return false;
      if (m_gifArbiter && !m_gifArbiter->empty())
          return false;
@@ -3912,7 +4629,7 @@ index 8590f14..657db23 100644
      data[0] = 0x01;
      data[1] = kPadAnalogMarker;
 diff --git a/ps2xRuntime/src/lib/ps2_runtime.cpp b/ps2xRuntime/src/lib/ps2_runtime.cpp
-index e60e0ba..9915f0a 100644
+index e60e0ba..43b257d 100644
 --- a/ps2xRuntime/src/lib/ps2_runtime.cpp
 +++ b/ps2xRuntime/src/lib/ps2_runtime.cpp
 @@ -1,4 +1,5 @@
@@ -3932,7 +4649,44 @@ index e60e0ba..9915f0a 100644
  }
  
  void PS2Runtime::setDebugUiCallbacks(DebugUiCallback initCallback,
-@@ -749,8 +750,23 @@ bool PS2Runtime::syncCoreSubsystems()
+@@ -608,6 +609,7 @@ PS2Runtime::~PS2Runtime()
+     try
+     {
+         requestStop();
++        m_memory.stopGraphicsThread();
+         m_iopSubsystem.reset();
+         m_iopHost.reset();
+ #if defined(PLATFORM_VITA)
+@@ -734,6 +736,28 @@ bool PS2Runtime::isIopMemoryRange(uint32_t address, size_t size) const
+     return m_iopSubsystem && m_iopSubsystem->isMemoryRange(address, size);
+ }
+ 
++void PS2Runtime::runVu1ForVif1(const std::function<void()> &run)
++{
++    // On the graphics thread there is no guest context. Kicks are only queued while the D/T breaks are off
++    // (see setGraphicsAsyncAllowed), so there is nothing to read from it or report back.
++    R5900Context *cpuContext = nullptr;
++    if (!m_memory.onGraphicsThread())
++    {
++        cpuContext = m_eeScheduler ? m_eeScheduler->currentContext() : nullptr;
++        if (!cpuContext)
++            cpuContext = &m_cpuContext;
++    }
++    m_vu1.state().dBitEnabled = cpuContext && (cpuContext->vu0_fbrst & (1u << 10)) != 0u;
++    m_vu1.state().tBitEnabled = cpuContext && (cpuContext->vu0_fbrst & (1u << 11)) != 0u;
++    run();
++    if (cpuContext)
++    {
++        cpuContext->vu0_vpu_stat = (cpuContext->vu0_vpu_stat & ~0x0600u) |
++                                   (m_vu1.state().stoppedByD ? 0x0200u : 0u) |
++                                   (m_vu1.state().stoppedByT ? 0x0400u : 0u);
++    }
++}
++
+ bool PS2Runtime::syncCoreSubsystems()
+ {
+     uint8_t *const rdram = m_memory.getRDRAM();
+@@ -749,45 +773,44 @@ bool PS2Runtime::syncCoreSubsystems()
      }
  
      m_gs.init(gsVram, static_cast<uint32_t>(PS2_GS_VRAM_SIZE), &m_memory.gs());
@@ -3943,7 +4697,8 @@ index e60e0ba..9915f0a 100644
 +                                       static const bool s_log = std::getenv("PS2X_IRQ_LOG") != nullptr;
 +                                       if (s_log)
 +                                       {
-+                                           const R5900Context *ctx = m_eeScheduler->currentContext();
++                                           const R5900Context *ctx =
++                                               m_memory.onGraphicsThread() ? nullptr : m_eeScheduler->currentContext();
 +                                           std::fprintf(stderr, "[gsraise] csr=0x%llx pc=0x%08x ra=0x%08x\n",
 +                                                        static_cast<unsigned long long>(m_memory.gs().csr.load()),
 +                                                        ctx ? ctx->pc : 0u, ctx ? getRegU32(ctx, 31) : 0u);
@@ -3956,8 +4711,61 @@ index e60e0ba..9915f0a 100644
 +                                        m_gs.processGIFPacket(data, size, path); });
      m_memory.setGifArbiter(&m_gifArbiter);
      m_memory.setVu1MscalCallback([this](uint32_t startPC, uint32_t top, uint32_t itop)
-                                  {
-@@ -815,12 +831,22 @@ bool PS2Runtime::initialize(const char *title)
+-                                 {
+-                                     R5900Context *cpuContext = m_eeScheduler ? m_eeScheduler->currentContext() : nullptr;
+-                                     if (!cpuContext)
+-                                     {
+-                                         cpuContext = &m_cpuContext;
+-                                     }
+-                                     m_vu1.state().dBitEnabled =
+-                                         (cpuContext->vu0_fbrst & (1u << 10)) != 0u;
+-                                     m_vu1.state().tBitEnabled =
+-                                         (cpuContext->vu0_fbrst & (1u << 11)) != 0u;
+-                                     m_vu1.execute(m_memory.getVU1Code(), PS2_VU1_CODE_SIZE,
+-                                                   m_memory.getVU1Data(), PS2_VU1_DATA_SIZE,
+-                                                   m_gs, &m_memory, startPC, top, itop, 65536);
+-                                     cpuContext->vu0_vpu_stat =
+-                                         (cpuContext->vu0_vpu_stat & ~0x0600u) |
+-                                         (m_vu1.state().stoppedByD ? 0x0200u : 0u) |
+-                                         (m_vu1.state().stoppedByT ? 0x0400u : 0u); });
++                                 { runVu1ForVif1([&]
++                                                 { m_vu1.execute(m_memory.getVU1Code(), PS2_VU1_CODE_SIZE,
++                                                                 m_memory.getVU1Data(), PS2_VU1_DATA_SIZE,
++                                                                 m_gs, &m_memory, startPC, top, itop, 65536); }); });
+     m_memory.setVu1MscntCallback([this](uint32_t top, uint32_t itop)
+-                                 {
+-                                     R5900Context *cpuContext = m_eeScheduler ? m_eeScheduler->currentContext() : nullptr;
+-                                     if (!cpuContext)
++                                 { runVu1ForVif1([&]
++                                                 { m_vu1.resume(m_memory.getVU1Code(), PS2_VU1_CODE_SIZE,
++                                                                m_memory.getVU1Data(), PS2_VU1_DATA_SIZE,
++                                                                m_gs, &m_memory, top, itop, 65536); }); });
++    m_memory.setGraphicsAsyncAllowed([this]
+                                      {
+-                                         cpuContext = &m_cpuContext;
+-                                     }
+-                                     m_vu1.state().dBitEnabled =
+-                                         (cpuContext->vu0_fbrst & (1u << 10)) != 0u;
+-                                     m_vu1.state().tBitEnabled =
+-                                         (cpuContext->vu0_fbrst & (1u << 11)) != 0u;
+-                                     m_vu1.resume(m_memory.getVU1Code(), PS2_VU1_CODE_SIZE,
+-                                                  m_memory.getVU1Data(), PS2_VU1_DATA_SIZE,
+-                                                  m_gs, &m_memory, top, itop, 65536);
+-                                     cpuContext->vu0_vpu_stat =
+-                                         (cpuContext->vu0_vpu_stat & ~0x0600u) |
+-                                         (m_vu1.state().stoppedByD ? 0x0200u : 0u) |
+-                                         (m_vu1.state().stoppedByT ? 0x0400u : 0u); });
++                                         // With the D or T break enabled, VU1 can stop mid-program and report it
++                                         // in VPU_STAT, so it has to run at the kick.
++                                         const R5900Context *context =
++                                             m_eeScheduler ? m_eeScheduler->currentContext() : nullptr;
++                                         if (!context)
++                                             context = &m_cpuContext;
++                                         return (context->vu0_fbrst & ((1u << 10) | (1u << 11))) == 0u; });
+     resetIop();
+     m_vu0.reset();
+     m_vu1.reset();
+@@ -815,12 +838,22 @@ bool PS2Runtime::initialize(const char *title)
  #if defined(PLATFORM_VITA)
          InitWindow(HOST_WINDOW_WIDTH, HOST_WINDOW_HEIGHT, title); // raylib vita does not support audio
  #else
@@ -3983,7 +4791,7 @@ index e60e0ba..9915f0a 100644
          if (m_debugUiInitCallback)
          {
              m_debugUiInitCallback(*this, m_debugUiUserData);
-@@ -1055,9 +1081,8 @@ bool PS2Runtime::loadELF(const std::string &elfPath)
+@@ -1055,9 +1088,8 @@ bool PS2Runtime::loadELF(const std::string &elfPath)
      }
      {
          std::lock_guard<std::mutex> lock(m_asyncCallbackStackMutex);
@@ -3995,7 +4803,30 @@ index e60e0ba..9915f0a 100644
      }
  
      LoadedModule module;
-@@ -1909,7 +1934,14 @@ uint32_t PS2Runtime::guestMalloc(uint32_t size, uint32_t alignment)
+@@ -1485,6 +1517,7 @@ bool PS2Runtime::dispatchGuestBranch(uint8_t *rdram,
+ 
+     RecompiledFunction targetFn = lookupFunction(targetPc);
+     const uint32_t entryPc = ctx->pc;
++    const uint64_t pausesBefore = m_eeScheduler ? m_eeScheduler->pauseCount() : 0u;
+     targetFn(rdram, ctx, this);
+ 
+     if (isStopRequested() || ctx->pc == 0u)
+@@ -1492,6 +1525,14 @@ bool PS2Runtime::dispatchGuestBranch(uint8_t *rdram,
+         return false;
+     }
+ 
++    // The callee paused for the scheduler (an interrupt, a time slice) instead of returning, so ctx->pc is
++    // where execution resumes: unwind. That address can equal this call's target (a recursive call paused just
++    // before entering the same function again), which must not read as "returned without setting pc".
++    if (m_eeScheduler && m_eeScheduler->pauseCount() != pausesBefore)
++    {
++        return false;
++    }
++
+     if (ctx->pc == entryPc)
+     {
+         ctx->pc = fallthroughPc;
+@@ -1909,7 +1950,14 @@ uint32_t PS2Runtime::guestMalloc(uint32_t size, uint32_t alignment)
  {
      std::lock_guard<std::mutex> lock(m_guestHeapMutex);
      ensureGuestHeapInitializedLocked();
@@ -4011,7 +4842,7 @@ index e60e0ba..9915f0a 100644
  }
  
  uint32_t PS2Runtime::guestCalloc(uint32_t count, uint32_t size, uint32_t alignment)
-@@ -2184,6 +2216,79 @@ __m128i PS2Runtime::Load128(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr)
+@@ -2184,6 +2232,79 @@ __m128i PS2Runtime::Load128(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr)
      }
  }
  
@@ -4091,7 +4922,7 @@ index e60e0ba..9915f0a 100644
  void PS2Runtime::Store8(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr, uint8_t value)
  {
      ps2TraceGuestWrite(rdram, vaddr, 1u, value, 0u, "WRITE8", ctx);
-@@ -2213,6 +2318,7 @@ void PS2Runtime::Store16(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr, uint
+@@ -2213,6 +2334,7 @@ void PS2Runtime::Store16(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr, uint
  void PS2Runtime::Store32(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr, uint32_t value)
  {
      ps2TraceGuestWrite(rdram, vaddr, 4u, value, 0u, "WRITE32", ctx);
@@ -4099,7 +4930,7 @@ index e60e0ba..9915f0a 100644
      try
      {
          m_memory.write32(vaddr, value);
-@@ -2227,6 +2333,7 @@ void PS2Runtime::Store32(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr, uint
+@@ -2227,6 +2349,7 @@ void PS2Runtime::Store32(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr, uint
  void PS2Runtime::Store64(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr, uint64_t value)
  {
      ps2TraceGuestWrite(rdram, vaddr, 8u, value, 0u, "WRITE64", ctx);
@@ -4107,7 +4938,7 @@ index e60e0ba..9915f0a 100644
      try
      {
          m_memory.write64(vaddr, value);
-@@ -2242,6 +2349,7 @@ void PS2Runtime::Store128(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr, __m
+@@ -2242,6 +2365,7 @@ void PS2Runtime::Store128(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr, __m
      alignas(16) uint64_t _parts[2];
      _mm_storeu_si128(reinterpret_cast<__m128i *>(_parts), value);
      ps2TraceGuestWrite(rdram, vaddr, 16u, _parts[0], _parts[1], "WRITE128", ctx);
@@ -4115,7 +4946,7 @@ index e60e0ba..9915f0a 100644
      try
      {
          m_memory.write128(vaddr, value);
-@@ -2470,11 +2578,19 @@ void PS2Runtime::run()
+@@ -2470,11 +2594,19 @@ void PS2Runtime::run()
  
      std::atomic<bool> gameThreadFinished{false};
  
@@ -4138,7 +4969,23 @@ index e60e0ba..9915f0a 100644
          {
              auto backend = std::make_unique<GSCpuBackend>();
              backend->SetAsync(true);
-@@ -2547,6 +2663,9 @@ void PS2Runtime::run()
+@@ -2483,6 +2615,15 @@ void PS2Runtime::run()
+         }
+     }
+ 
++    // VIF1, VU1 and the GIF run on a graphics thread unless PS2X_MTVU=0. The VIF1 trace and history dumps read
++    // DMA bookkeeping that the EE thread updates, so they keep graphics on that thread.
++    {
++        const char *mtvu = std::getenv("PS2X_MTVU");
++        if (!(mtvu && mtvu[0] == '0') && !std::getenv("PS2X_VU1_TRACE") && !std::getenv("PS2X_VU1_ZEROW_DUMP"))
++            m_memory.startGraphicsThread();
++        std::cout << "Graphics thread: " << (m_memory.graphicsThreadRunning() ? "on" : "off") << std::endl;
++    }
++
+     std::thread gameThread([&]()
+                            {
+         ThreadNaming::SetCurrentThreadName("GameThread");
+@@ -2547,6 +2688,9 @@ void PS2Runtime::run()
          ClearBackground(BLACK);
          const float srcWidth = static_cast<float>(std::max<uint32_t>(1u, presentWidth));
          const float srcHeight = static_cast<float>(std::max<uint32_t>(1u, presentHeight));
@@ -4148,7 +4995,7 @@ index e60e0ba..9915f0a 100644
          const float screenWidth = static_cast<float>(GetScreenWidth());
          const float screenHeight = static_cast<float>(GetScreenHeight());
          const float scale = std::min(screenWidth / srcWidth, screenHeight / srcHeight);
-@@ -2559,6 +2678,7 @@ void PS2Runtime::run()
+@@ -2559,6 +2703,7 @@ void PS2Runtime::run()
              dstWidth,
              dstHeight};
          DrawTexturePro(frameTex, srcRect, dstRect, Vector2{0.0f, 0.0f}, 0.0f, WHITE);
@@ -4156,7 +5003,14 @@ index e60e0ba..9915f0a 100644
          if (m_debugUiInitialized && m_debugUiDrawCallback)
          {
              m_debugUiDrawCallback(*this, m_debugUiUserData);
-@@ -2584,6 +2704,10 @@ void PS2Runtime::run()
+@@ -2578,12 +2723,17 @@ void PS2Runtime::run()
+     {
+         gameThread.join();
+     }
++    m_memory.stopGraphicsThread();
+ 
+     if (m_debugUiInitialized && m_debugUiShutdownCallback)
+     {
          m_debugUiShutdownCallback(*this, m_debugUiUserData);
          m_debugUiInitialized = false;
      }
@@ -4168,10 +5022,10 @@ index e60e0ba..9915f0a 100644
      CloseWindow();
  
 diff --git a/ps2xRuntime/src/lib/ps2_vif1_interpreter.cpp b/ps2xRuntime/src/lib/ps2_vif1_interpreter.cpp
-index f872edd..5b9e04f 100644
+index f872edd..1aeae9e 100644
 --- a/ps2xRuntime/src/lib/ps2_vif1_interpreter.cpp
 +++ b/ps2xRuntime/src/lib/ps2_vif1_interpreter.cpp
-@@ -1,6 +1,137 @@
+@@ -1,6 +1,225 @@
  // Based on Blackline Interactive implementation
  #include "runtime/ps2_memory.h"
 +#include <algorithm>
@@ -4179,6 +5033,7 @@ index f872edd..5b9e04f 100644
 +#include <chrono>
 +#include <cstdio>
 +#include <cstdlib>
++#include <smmintrin.h>
 +
 +namespace
 +{
@@ -4306,10 +5161,105 @@ index f872edd..5b9e04f 100644
 +        return t.file;
 +    }
 +}
++
++// Tests (and PS2X_VIF_SLOW_UNPACK=1, for timing) compare the two UNPACK paths by turning the fast one off.
++bool g_ps2xVifFastUnpack = std::getenv("PS2X_VIF_SLOW_UNPACK") == nullptr;
++
++namespace
++{
++    // UNPACK without masking or ROW addition that writes every source vector (CL >= WL): the common case, so a
++    // whole vector is decoded at a time. `Bits` is the element size, or 5 for V4-5. V2 and V3 leave the lanes
++    // they don't supply untouched, as the general path does.
++    template <int Components, int Bits, bool ZeroExtend>
++    __m128i decodeUnpackVector(const uint8_t *source)
++    {
++        __m128i value;
++        if constexpr (Bits == 32)
++        {
++            if constexpr (Components == 4)
++                value = _mm_loadu_si128(reinterpret_cast<const __m128i *>(source));
++            else
++            {
++                uint32_t lanes[4] = {};
++                std::memcpy(lanes, source, Components * 4u);
++                value = _mm_loadu_si128(reinterpret_cast<const __m128i *>(lanes));
++            }
++        }
++        else if constexpr (Bits == 16)
++        {
++            uint16_t lanes[8] = {};
++            std::memcpy(lanes, source, Components * 2u);
++            const __m128i raw = _mm_loadu_si128(reinterpret_cast<const __m128i *>(lanes));
++            value = ZeroExtend ? _mm_cvtepu16_epi32(raw) : _mm_cvtepi16_epi32(raw);
++        }
++        else if constexpr (Bits == 8)
++        {
++            uint32_t packed = 0;
++            std::memcpy(&packed, source, Components);
++            const __m128i raw = _mm_cvtsi32_si128(static_cast<int>(packed));
++            value = ZeroExtend ? _mm_cvtepu8_epi32(raw) : _mm_cvtepi8_epi32(raw);
++        }
++        else // V4-5: RGBA5551 to 8 bits per channel
++        {
++            uint16_t packed = 0;
++            std::memcpy(&packed, source, sizeof(packed));
++            value = _mm_setr_epi32((packed & 0x1F) << 3, ((packed >> 5) & 0x1F) << 3, ((packed >> 10) & 0x1F) << 3,
++                                   (packed >> 15) << 7);
++        }
++        if constexpr (Components == 1)
++            value = _mm_shuffle_epi32(value, 0x00);
++        return value;
++    }
++
++    template <int Components, int Bits, bool ZeroExtend>
++    void unpackPlain(uint8_t *vuData, const uint8_t *source, uint32_t count, uint32_t vuAddr, uint32_t cl, uint32_t wl)
++    {
++        constexpr uint32_t kSourceBytes = Bits == 5 ? 2u : static_cast<uint32_t>(Components * Bits) / 8u;
++        uint32_t blockBase = vuAddr, cyclePos = 0;
++        for (uint32_t k = 0; k < count; ++k, source += kSourceBytes)
++        {
++            auto *destination = reinterpret_cast<__m128i *>(vuData + ((blockBase + cyclePos) & 0x3FFu) * 16u);
++            __m128i value = decodeUnpackVector<Components, Bits, ZeroExtend>(source);
++            if constexpr (Components == 2)
++                value = _mm_blend_epi16(_mm_loadu_si128(destination), value, 0x0F);
++            else if constexpr (Components == 3)
++                value = _mm_blend_epi16(_mm_loadu_si128(destination), value, 0x3F);
++            _mm_storeu_si128(destination, value);
++            if (++cyclePos == wl)
++            {
++                cyclePos = 0;
++                blockBase += cl;
++            }
++        }
++    }
++
++    using UnpackPlainFn = void (*)(uint8_t *, const uint8_t *, uint32_t, uint32_t, uint32_t, uint32_t);
++
++    // Null for the formats left to the general path (the undefined VL=3 ones other than V4-5).
++    template <bool ZeroExtend>
++    UnpackPlainFn plainUnpackFor(uint32_t vn, uint32_t vl)
++    {
++        static constexpr UnpackPlainFn kTable[16] = {
++            &unpackPlain<1, 32, ZeroExtend>, &unpackPlain<1, 16, ZeroExtend>, &unpackPlain<1, 8, ZeroExtend>, nullptr,
++            &unpackPlain<2, 32, ZeroExtend>, &unpackPlain<2, 16, ZeroExtend>, &unpackPlain<2, 8, ZeroExtend>, nullptr,
++            &unpackPlain<3, 32, ZeroExtend>, &unpackPlain<3, 16, ZeroExtend>, &unpackPlain<3, 8, ZeroExtend>, nullptr,
++            &unpackPlain<4, 32, ZeroExtend>, &unpackPlain<4, 16, ZeroExtend>, &unpackPlain<4, 8, ZeroExtend>,
++            &unpackPlain<4, 5, ZeroExtend>};
++        return kTable[((vn & 3u) << 2) | (vl & 3u)];
++    }
++}
  
  enum VIFCmd : uint8_t
  {
-@@ -313,6 +444,16 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
+@@ -299,6 +518,7 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
+ {
+     if (sizeBytes == 0u)
+         return;
++    syncGraphics("VIF1 data");
+ 
+     uint32_t pos = 0;
+ 
+@@ -313,6 +533,16 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
              }
  
              const uint32_t chunkQw = std::min<uint32_t>(m_vif1PendingPath2ImageQwc, availableQw);
@@ -4326,7 +5276,7 @@ index f872edd..5b9e04f 100644
              std::vector<uint8_t> imagePacket(16u + static_cast<size_t>(chunkQw) * 16u, 0u);
              const uint64_t imageTag =
                  static_cast<uint64_t>(chunkQw & 0x7FFFu) |
-@@ -343,6 +484,10 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
+@@ -343,6 +573,10 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
          // Track most-recent command for VIFn_CODE emulation.
          vif1_regs.code = cmd;
          vif1_regs.num = num;
@@ -4337,7 +5287,7 @@ index f872edd..5b9e04f 100644
          if (irq)
              vif1_regs.stat |= (1u << 11); // INT
  
-@@ -362,18 +507,24 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
+@@ -362,18 +596,24 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
              vif1_regs.ofst = imm & 0x3FFu;
              vif1_regs.tops = vif1_regs.base & 0x3FFu;
              vif1_regs.stat &= ~(1u << 7); // clear DBF
@@ -4362,7 +5312,7 @@ index f872edd..5b9e04f 100644
              continue;
          }
          else if (opcode == VIF_STMOD)
-@@ -416,6 +567,61 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
+@@ -416,6 +656,61 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
                  vif1_regs.tops = (vif1_regs.base + vif1_regs.ofst) & 0x3FFu;
              vif1_regs.stat ^= (1u << 7); // toggle DBF
  
@@ -4424,7 +5374,7 @@ index f872edd..5b9e04f 100644
              if (m_vu1MscalCallback)
                  m_vu1MscalCallback(startPC, runTop, runItop);
              continue;
-@@ -571,6 +777,9 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
+@@ -571,9 +866,22 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
                  vuAddr = (vuAddr + (vif1_regs.tops & 0x3FFu)) & 0x3FFu;
  
              const bool zeroExtend = (imm & 0x4000u) != 0u;
@@ -4434,7 +5384,20 @@ index f872edd..5b9e04f 100644
  
              if (m_vu1Data && totalBytes > 0 && pos + totalBytes <= sizeBytes)
              {
-@@ -697,13 +906,14 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
++                const UnpackPlainFn plain =
++                    g_ps2xVifFastUnpack && !maskEnable && (vif1_regs.mode & 3u) == 0u && cl >= wl
++                        ? (zeroExtend ? plainUnpackFor<true>(vn, vl) : plainUnpackFor<false>(vn, vl))
++                        : nullptr;
++                if (plain)
++                {
++                    plain(m_vu1Data, data + pos, writeVectorCount, vuAddr, cl, wl);
++                    pos += totalBytes;
++                    continue;
++                }
+                 const uint8_t *srcBase = data + pos;
+                 uint32_t srcIndex = 0u;
+                 for (uint32_t writeIndex = 0; writeIndex < writeVectorCount; ++writeIndex)
+@@ -697,13 +1005,14 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
                      }
                      else if (vl == 3u && vn == 3u)
                      {
@@ -8316,10 +9279,61 @@ index 6c1bdf0..6b65fd3 100644
                       "callback invocation must not reuse the caller stack");
          });
 diff --git a/ps2xTest/src/ps2_memory_tests.cpp b/ps2xTest/src/ps2_memory_tests.cpp
-index fc8d86b..aac01ec 100644
+index fc8d86b..901f482 100644
 --- a/ps2xTest/src/ps2_memory_tests.cpp
 +++ b/ps2xTest/src/ps2_memory_tests.cpp
-@@ -798,6 +798,36 @@ void register_ps2_memory_tests()
+@@ -7,6 +7,11 @@
+ #include "Stubs/DMA.h"
+ #include "Stubs/GS.h"
+ 
++#include <string>
++#include <random>
++#include <atomic>
++#include <chrono>
++#include <thread>
+ #include <algorithm>
+ #include <cstdint>
+ #include <cstring>
+@@ -184,6 +189,38 @@ namespace
+     }
+ }
+ 
++// Defined in ps2_vif1_interpreter.cpp.
++extern bool g_ps2xVifFastUnpack;
++
++namespace
++{
++    // A VIF1 stream: a DIRECT qword (whose GIF callback can stall the graphics thread), a V4-32 unpack of
++    // `values` to VU1 data quadword 0x10, then MARK.
++    std::vector<uint8_t> makeGraphicsThreadStream(const uint32_t (&values)[4], uint16_t mark)
++    {
++        std::vector<uint8_t> stream;
++        appendU32(stream, makeVifCmd(0x50u, 0u, 1u)); // DIRECT, one quadword
++        appendU64(stream, 0x1111111111111111ull);
++        appendU64(stream, 0x2222222222222222ull);
++        appendU32(stream, makeVifCmd(0x01u, 0u, 0x0101u)); // STCYCL CL=1 WL=1
++        appendU32(stream, makeVifCmd(0x6Cu, 1u, 0x10u));   // UNPACK V4-32
++        for (uint32_t value : values)
++            appendU32(stream, value);
++        appendU32(stream, makeVifCmd(0x07u, 0u, mark)); // MARK
++        while (stream.size() % 16u != 0u)
++            appendU32(stream, 0u);
++        return stream;
++    }
++
++    void kickVif1Normal(PS2Memory &mem, uint32_t address, const std::vector<uint8_t> &stream)
++    {
++        std::memcpy(mem.getRDRAM() + address, stream.data(), stream.size());
++        mem.writeIORegister(0x10009010u, address);
++        mem.writeIORegister(0x10009020u, static_cast<uint32_t>(stream.size() / 16u));
++        mem.writeIORegister(0x10009000u, 0x101u);
++    }
++}
++
+ void register_ps2_memory_tests()
+ {
+     MiniTest::Case("PS2Memory", [](TestCase &tc)
+@@ -798,6 +835,36 @@ void register_ps2_memory_tests()
              t.IsTrue((mem.vif1_regs.stat & (1u << 11)) == 0u, "FBRST.STC should clear VIF1 STAT.INT");
          });
  
@@ -8356,11 +9370,235 @@ index fc8d86b..aac01ec 100644
          tc.Run("VIF FBRST RST clears VIF1 command state", [](TestCase &t)
          {
              PS2Memory mem;
+@@ -2944,5 +3011,168 @@ void register_ps2_memory_tests()
+             t.IsTrue(threwRead32, "unaligned read32 should throw");
+             t.IsTrue(threwWrite64, "unaligned write64 should throw");
+         });
++        tc.Run("VIF1 plain UNPACK fast path matches the general path for every format", [](TestCase &t)
++        {
++            PS2Memory mem;
++            t.IsTrue(mem.initialize(), "PS2Memory initialize should succeed");
++            uint8_t *vu = mem.getVU1Data();
++            std::mt19937 random(7);
++            uint32_t compared = 0;
++            std::string failure;
++            for (uint32_t trial = 0; trial < 4000u && failure.empty(); ++trial)
++            {
++                const uint32_t vn = random() % 4u;
++                uint32_t vl = random() % 4u;
++                if (vl == 3u && vn != 3u)
++                    vl = 2u; // VL=3 exists only as V4-5
++                const uint32_t usn = random() % 2u;
++                const uint32_t wl = 1u + random() % 4u;
++                const uint32_t cl = wl + random() % 3u; // CL >= WL: every vector comes from the stream
++                const uint32_t num = 1u + random() % 64u;
++                const uint32_t address = random() % 0x400u; // wraps at the top of VU data memory
++                const uint32_t elementBits = vl == 3u ? 16u : (vn + 1u) * (32u >> vl);
++                const uint32_t dataBytes = ((num * ((elementBits + 7u) / 8u)) + 3u) & ~3u;
++
++                std::vector<uint32_t> packet;
++                packet.push_back(0x01000000u | (wl << 8) | cl); // STCYCL
++                packet.push_back(((0x60u | (vn << 2) | vl) << 24) | ((num & 0xFFu) << 16) | (usn << 14) | address);
++                for (uint32_t k = 0; k < dataBytes / 4u; ++k)
++                    packet.push_back(random());
++
++                std::vector<uint8_t> start(PS2_VU1_DATA_SIZE);
++                for (uint8_t &byte : start)
++                    byte = static_cast<uint8_t>(random());
++                std::vector<uint8_t> results[2];
++                for (int fast = 0; fast < 2; ++fast)
++                {
++                    std::memcpy(vu, start.data(), start.size());
++                    g_ps2xVifFastUnpack = fast != 0;
++                    mem.processVIF1Data(reinterpret_cast<const uint8_t *>(packet.data()),
++                                        static_cast<uint32_t>(packet.size() * 4u));
++                    results[fast].assign(vu, vu + PS2_VU1_DATA_SIZE);
++                }
++                g_ps2xVifFastUnpack = true;
++                ++compared;
++                if (results[0] != results[1])
++                    failure = "differs for vn=" + std::to_string(vn) + " vl=" + std::to_string(vl) + " usn=" +
++                              std::to_string(usn) + " cl=" + std::to_string(cl) + " wl=" + std::to_string(wl) +
++                              " num=" + std::to_string(num) + " addr=" + std::to_string(address);
++            }
++            t.IsTrue(failure.empty(), failure.empty() ? "paths agree" : failure);
++            t.Equals(compared, 4000u, "every trial should run");
++        });
++
++        tc.Run("graphics thread runs jobs in order and stop() finishes the queue", [](TestCase &t)
++        {
++            Ps2GraphicsThread thread;
++            thread.start();
++            std::vector<int> order; // only the graphics thread writes it until waitIdle/stop returns
++            std::atomic<bool> offThread{false};
++            for (int i = 0; i < 100; ++i)
++            {
++                thread.submit([&, i]
++                              {
++                                  if (!thread.onThread())
++                                      offThread = true;
++                                  order.push_back(i); },
++                              16u);
++            }
++            thread.waitIdle("test");
++            t.IsFalse(thread.busy(), "waitIdle should leave nothing queued");
++            t.IsFalse(offThread.load(), "jobs should run on the graphics thread");
++            t.IsFalse(thread.onThread(), "the caller is not the graphics thread");
++            t.Equals(order.size(), static_cast<size_t>(100u), "every job should have run");
++
++            for (int i = 100; i < 120; ++i)
++            {
++                thread.submit([&, i]
++                              {
++                                  std::this_thread::sleep_for(std::chrono::milliseconds(1));
++                                  order.push_back(i); },
++                              16u);
++            }
++            thread.stop();
++            t.Equals(order.size(), static_cast<size_t>(120u), "stop() should run the queued jobs first");
++            t.IsTrue(std::is_sorted(order.begin(), order.end()), "jobs should run in submission order");
++            t.IsFalse(thread.running(), "the thread should be gone after stop()");
++        });
++
++        tc.Run("graphics thread unpacks a VIF1 kick from a copy and EE VU1 reads wait for it", [](TestCase &t)
++        {
++            PS2Memory mem;
++            t.IsTrue(mem.initialize(), "PS2Memory initialize should succeed");
++            const std::thread::id testThread = std::this_thread::get_id();
++            std::atomic<bool> ranElsewhere{false};
++            mem.setGifPacketCallback([&](const uint8_t *, uint32_t)
++            {
++                ranElsewhere = std::this_thread::get_id() != testThread;
++                std::this_thread::sleep_for(std::chrono::milliseconds(30)); // the guest runs on meanwhile
++            });
++            mem.startGraphicsThread();
++
++            constexpr uint32_t kBase = 0x00100000u;
++            for (const bool chain : {true, false})
++            {
++                const uint32_t values[4] = {chain ? 0x10u : 0x20u, 2u, 3u, 4u};
++                const std::vector<uint8_t> stream = makeGraphicsThreadStream(values, 0x55u);
++                ranElsewhere = false;
++                uint32_t sourceStart = kBase;
++                if (chain)
++                {
++                    writeDmaTag(mem.getRDRAM(), kBase,
++                                makeDmaTag(static_cast<uint16_t>(stream.size() / 16u), 7u, 0u)); // END
++                    sourceStart = kBase + 16u;
++                    std::memcpy(mem.getRDRAM() + sourceStart, stream.data(), stream.size());
++                    mem.writeIORegister(0x10009030u, kBase);
++                    mem.writeIORegister(0x10009000u, 0x105u);
++                }
++                else
++                {
++                    kickVif1Normal(mem, sourceStart, stream);
++                }
++                t.IsTrue((mem.readIORegister(0x10009000u) & 0x100u) == 0u, "the channel should read as done at once");
++                std::memset(mem.getRDRAM() + sourceStart, 0xEE, stream.size()); // the guest reuses its buffer
++
++                t.Equals(mem.read32(PS2_VU1_DATA_BASE + 0x100u), values[0],
++                         "an EE read of VU1 memory should wait for the unpack, which uses the data as kicked");
++                t.IsFalse(mem.graphicsBusy(), "nothing should be left queued after the read");
++                t.IsTrue(ranElsewhere.load(), "the GIF packet should be processed off the EE thread");
++            }
++        });
++
++        tc.Run("graphics thread: a VIF1 register write waits for queued VIF1 work", [](TestCase &t)
++        {
++            PS2Memory mem;
++            t.IsTrue(mem.initialize(), "PS2Memory initialize should succeed");
++            mem.setGifPacketCallback([](const uint8_t *, uint32_t)
++                                     { std::this_thread::sleep_for(std::chrono::milliseconds(30)); });
++            mem.startGraphicsThread();
++
++            const uint32_t values[4] = {1u, 2u, 3u, 4u};
++            kickVif1Normal(mem, 0x00100000u, makeGraphicsThreadStream(values, 0x55u));
++
++            mem.writeIORegister(0x10003C30u, 0x1234u); // VIF1_MARK
++            mem.stopGraphicsThread();
++            t.Equals(mem.vif1_regs.mark, 0x1234u, "the stream's MARK must not land after the EE's write");
++        });
++
++        tc.Run("graphics thread: kicks stay on the EE thread when asynchronous VU1 is not allowed", [](TestCase &t)
++        {
++            PS2Memory mem;
++            t.IsTrue(mem.initialize(), "PS2Memory initialize should succeed");
++            const std::thread::id testThread = std::this_thread::get_id();
++            std::atomic<bool> ranHere{false};
++            mem.setGifPacketCallback([&](const uint8_t *, uint32_t)
++                                     { ranHere = std::this_thread::get_id() == testThread; });
++            mem.setGraphicsAsyncAllowed([]
++                                        { return false; });
++            mem.startGraphicsThread();
++
++            const uint32_t values[4] = {7u, 2u, 3u, 4u};
++            kickVif1Normal(mem, 0x00100000u, makeGraphicsThreadStream(values, 0x55u));
++
++            t.IsTrue(ranHere.load(), "the kick should be processed by the calling thread");
++            t.Equals(mem.vif1_regs.mark, 0x55u, "and be finished when the kick returns");
++        });
+     });
+ }
 diff --git a/ps2xTest/src/ps2_runtime_expansion_tests.cpp b/ps2xTest/src/ps2_runtime_expansion_tests.cpp
-index 2175c84..50e989e 100644
+index 2175c84..01e1659 100644
 --- a/ps2xTest/src/ps2_runtime_expansion_tests.cpp
 +++ b/ps2xTest/src/ps2_runtime_expansion_tests.cpp
-@@ -935,7 +935,7 @@ void register_ps2_runtime_expansion_tests()
+@@ -166,6 +166,25 @@ namespace
+         }
+     }
+ 
++    // Like a generated function that recurses: it calls itself once. An interrupt posted by another thread
++    // makes the runtime pause just before that inner call, with ctx->pc left at this function's own entry.
++    constexpr uint32_t kRecursiveEntry = 0x3600u;
++    uint32_t gRecursiveDepth = 0u;
++
++    void testRecursiveCallHandler(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
++    {
++        if (ctx->pc == kRecursiveEntry && gRecursiveDepth++ == 0u)
++        {
++            runtime->postEeEvent(EeEvent{EeEventType::GsEvent, 0, 0});
++            if (!runtime->dispatchGuestBranch(rdram, ctx, kRecursiveEntry, 0x3610u, 0x3618u,
++                                              PS2Runtime::GuestBranchKind::DirectCall, "JAL"))
++            {
++                return;
++            }
++        }
++        ctx->pc = 0x2008u; // jr $ra
++    }
++
+     std::atomic<uint32_t> gGuestJumpTargetCount{0u};
+ 
+     void testGuestJumpTargetHandler(uint8_t *, R5900Context *, PS2Runtime *)
+@@ -455,6 +474,28 @@ void register_ps2_runtime_expansion_tests()
+                      "callee transfer PC should be preserved");
+         });
+ 
++        tc.Run("a pause before a recursive call is not mistaken for the outer call returning", [](TestCase &t)
++        {
++            // The outer call into the function must see the inner pause as a pause. It used to read the
++            // resume address (the function's own entry) as "returned", carried on in the caller with the
++            // inner stack frame, and crashed (GoW2's nested UI movies, once interrupts arrived from the
++            // graphics thread).
++            PS2Runtime runtime;
++            runtime.registerFunction(kRecursiveEntry, &testRecursiveCallHandler);
++            gRecursiveDepth = 0u;
++
++            R5900Context ctx{};
++            ctx.pc = 0x2000u;
++
++            const bool returnedToFallthrough = runtime.dispatchGuestBranch(
++                nullptr, &ctx, kRecursiveEntry, 0x2000u, 0x2008u,
++                PS2Runtime::GuestBranchKind::DirectCall, "JAL");
++
++            t.IsFalse(returnedToFallthrough, "the caller must unwind to the scheduler");
++            t.Equals(ctx.pc, kRecursiveEntry, "execution must resume at the inner call");
++            t.Equals(gRecursiveDepth, 1u, "the inner call has not started yet");
++        });
++
+         tc.Run("dispatchGuestBranch rejects missing exact targets", [](TestCase &t)
+         {
+             PS2Runtime runtime;
+@@ -935,7 +976,7 @@ void register_ps2_runtime_expansion_tests()
              ps2_stubs::sceIpuInit(rdram.data(), &ctx, &runtime);
  
              t.IsFalse(runtime.isStopRequested(),
@@ -8369,7 +9607,7 @@ index 2175c84..50e989e 100644
              // The final reset strobe empties the FIFO and, being write-only, leaves IPU_CTRL reading clear.
              t.Equals(runtime.memory().read32(0x10002010u), 0u,
                       "sceIpuInit should end by resetting the IPU");
-@@ -943,7 +943,7 @@ void register_ps2_runtime_expansion_tests()
+@@ -943,7 +984,7 @@ void register_ps2_runtime_expansion_tests()
                       "sceIpuInit should leave IPU_CMD reset after initialization");
          });
  
@@ -8378,7 +9616,7 @@ index 2175c84..50e989e 100644
          {
              PS2Runtime runtime;
              std::vector<uint8_t> rdram(PS2_RAM_SIZE, 0u);
-@@ -959,12 +959,13 @@ void register_ps2_runtime_expansion_tests()
+@@ -959,12 +1000,13 @@ void register_ps2_runtime_expansion_tests()
              runtime.eeScheduler().reset(rdram.data(), context);
              runtime.eeScheduler().run();
  

@@ -33,6 +33,9 @@ FSR 1 upscaling).
 - **VU1 recompiler**: the PS2's vector-unit microprograms are translated to
   native x86-64 as the game uploads them (Windows x64). It matches the
   interpreter bit for bit on 120,000 random test programs.
+- **Graphics thread**: VIF1, VU1 and the graphics paths run on their own
+  thread, so the game prepares the next frame while this one is drawn
+  (`PS2X_MTVU=0` turns it off).
 - **Performance monitor** (F3): game FPS, frame times, CPU per thread, RAM and
   GPU memory.
 - **Debug tooling**: sampling profiler, memory watchpoints, offline GPU and
@@ -44,7 +47,8 @@ Runtime fixes found along the way (ps2recomp bugs exposed by this game) are in
 translations, VU1 JR/JALR register timing and EFU opcodes, VU upper results
 written to vf0 leaking into the lower instruction, `OPMSUB`/`OPMULA` hazard
 lanes, VU denormals and fast-math rounding, `sceIpuInit` calling a
-hard-coded address from another game, VIF V4-5 unpack,
+hard-coded address from another game, a paused recursive call mistaken for a
+return (froze the game in its nested menus and HUD movies), VIF V4-5 unpack,
 long DMA chains cut off after 4,096 tags, GS interrupt delivery, interrupt
 stacks overlapping the game heap, IOP file I/O, DVD dual-layer reads, boot
 arguments, libpad2 pressure data, libmpeg and libipu behaviour, rasterizer
@@ -57,11 +61,12 @@ camera and all animation came out skewed.
 
 ## What remains
 
-- **Performance** (top priority): 18-21 FPS in combat with the GPU renderer
-  (47-56 ms per frame; about 4 FPS with the software renderer). The target is
-  a solid 50. The game's main thread is now the limit: VU1, unpacking VU1's
-  data and the game code run one after another on it. Next: faster unpacking,
-  then VU1 and the GPU renderer's CPU work on their own cores.
+- **Performance** (top priority): with the GPU renderer, combat now mostly
+  holds 30 fps (33 ms per frame, some frames 50 ms) and lighter scenes reach
+  60 (about 4 FPS in combat with the software renderer). The target is a solid
+  60. Graphics work (VU1, unpacking and the GPU renderer's processor side) now
+  runs on its own thread, about 25 ms per combat frame there. Next: split that
+  thread and cut its costs.
 - **PAL timing**: the emulated screen refresh runs at 60 Hz instead of 50 Hz.
 - **Rendering**: GS mipmapping isn't implemented yet.
 - **Audio**: sound is generated but plays at the emulator's speed.

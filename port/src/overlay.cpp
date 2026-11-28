@@ -32,6 +32,36 @@ namespace gow2::overlay
         std::array<std::atomic<float>, kHistory> g_frameMs{};
         std::chrono::steady_clock::time_point g_lastFlip{};
 
+        // GOW2_FRAMELOG=<file>: one line per game frame, "<seconds since the first frame>,<frame ms>", for
+        // tools/debug/framestats.py. Flushed every second, since runs are often killed rather than closed.
+        struct FrameLog
+        {
+            std::FILE *file = nullptr;
+            std::chrono::steady_clock::time_point origin{};
+            std::chrono::steady_clock::time_point flushed{};
+
+            FrameLog()
+            {
+                if (const char *path = std::getenv("GOW2_FRAMELOG"))
+                    file = std::fopen(path, "w");
+            }
+
+            void add(std::chrono::steady_clock::time_point now, float ms)
+            {
+                if (!file)
+                    return;
+                if (origin.time_since_epoch().count() == 0)
+                    origin = flushed = now;
+                std::fprintf(file, "%.3f,%.3f\n", std::chrono::duration<double>(now - origin).count(), ms);
+                if (now - flushed >= std::chrono::seconds(1))
+                {
+                    std::fflush(file);
+                    flushed = now;
+                }
+            }
+        };
+        FrameLog g_frameLog;
+
         struct VblankSample
         {
             std::chrono::steady_clock::time_point time{};
@@ -124,6 +154,7 @@ namespace gow2::overlay
         {
             const float ms = std::chrono::duration<float, std::milli>(now - g_lastFlip).count();
             g_frameMs[g_flips.load(std::memory_order_relaxed) % kHistory].store(ms, std::memory_order_relaxed);
+            g_frameLog.add(now, ms);
         }
         g_lastFlip = now;
         g_flips.fetch_add(1, std::memory_order_relaxed);
