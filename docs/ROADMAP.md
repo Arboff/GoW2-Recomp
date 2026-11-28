@@ -14,7 +14,8 @@
 | Presentation: 4:3 / stretch / integer, FSR 1 EASU + RCAS, fullscreen | working |
 | Language select → main menu → difficulty select | working |
 | Intro FMV after New Game | stream decodes; the game requests only one picture and doesn't move on to the level yet |
-| Menu rendering | right as far as checked: 3D title scene, logo, text; the cloth/fire hatching is fixed. Open: darker trapezoid panel behind the menu (probably intended) |
+| Menu rendering | right as far as checked: 3D title scene, logo, text, camera/perspective (MMI fix), no seams on full-screen effects (fill rule), no hatching |
+| Loading screen after New Game (Kratos's face) | skinned models now get their bone matrices (fromSPR destination chain), but the animated pose has bogus non-uniform scale, so the face renders as huge broken polygons. Next: the EE animation decode (see Rendering) |
 | Menu frame rate | ~5.3 VSyncs/s (from 1.4); VU1 interpretation dominates, GS has spare capacity |
 
 ## Bring-up log (2026-11-27)
@@ -90,6 +91,37 @@ are in `config/gow2_sces54206.toml.in`.
     vertices in canonical order, identical on every path. Found with
     `PS2X_GS_VRAMDUMP` + `tools/debug/gsvram.py`, which decode intermediate
     render targets.
+15. **Crooked flag, skewed camera (MMI permutes).** The language flag drew as
+    a trapezoid and the menu camera looked tilted. GoW2's matrix helper
+    (`0x154238`) builds rows with `prot3w`/`pexew`, and ps2recomp's macros had
+    the wrong lane orders, so z became y (row1 = (0, s, s, 0)). Fixed against
+    the EE manual: PEXEW, PROT3W, PEXCW, PEXEH, PEXCH, PINTH, PINTEH, PADDUH/
+    PSUBUH saturation, PMULTH (all eight products into the 128-bit HI/LO),
+    PMFHI/PMFLO returning both halves. Needs the recompiler rebuilt and the
+    code regenerated. Covered by the new `PS2MMIPermute` test.
+16. **Diagonal seams on full-screen effects (fill rule).** The triangle edge
+    test was inclusive on every edge (`w >= -1e-4`), so pixel centres on the
+    shared diagonal of a quad were drawn twice and blended effects showed a
+    dark line. Coverage now uses exact edge functions in double (vertex
+    positions are 1/16 multiples) with the GS top-left rule.
+17. **XGKICK packets over 64 KB.** GoW2 streams big IMAGE uploads through one
+    XGKICK while the microprogram refills VU memory. The runtime kept the
+    packet in a fixed 64 KB array (zeroed on every kick) and aborted the
+    program on overflow (reported as `[VU1 reserved lower] 0xfffffffb`, a
+    sentinel, not an opcode). The buffer now grows on demand.
+18. **IPU tables from another game.** ps2recomp's `sceIpuInit` stub fed SETIQ/
+    SETVQ from fixed addresses (`0x1721e0`), which in GoW2 is MIPS code, so
+    every IDEC/BDEC macroblock would dequantise with garbage. It now loads
+    libipu's own tables (default intra matrix, flat non-intra, VQ CLUT; in
+    GoW2 at `0x2D8ED0`/`0x2D8F20` after `PsIIlibipu  3000`).
+19. **Invisible skinned models (fromSPR destination chain).** GoW2 computes
+    bone matrices in the scratchpad and scatters them into palettes with a
+    fromSPR DMA in destination-chain mode (tags in the SPR stream: `cnt` ADDR
+    QWC, then `end`). The runtime only handled normal mode for fromSPR and
+    silently dropped these, so every palette stayed zero, the VU1 skinning
+    program got w = 0 and the models collapsed to a point. Implemented; the
+    palettes now arrive (bind-pose frames are clean rigid 0.1-scale
+    matrices), which exposed the next problem (see Rendering).
 
 How the menu works (useful for later UI work): pad state →
 `0x157868` accumulates pressed/released edges → `0x157570` matches the
@@ -121,7 +153,21 @@ Rendering/VU debugging (all write next to the executable):
 - `PS2X_VU1_EXEC_TRACE=<s>,<runs>` logs every executed VU1 instruction pair
   with VI1-15 (`vu1_exec.txt`).
 - `PS2X_VU1_RUNAWAY=1` saves the first VU1 run that exhausts its cycle
-  budget. `PS2X_VU1_BUDGET_LOG=1` reports budget hits.
+  budget (or stops on a reserved instruction). `PS2X_VU1_BUDGET_LOG=1`
+  reports budget hits. `PS2X_VU1_FAULT_DUMP=1` writes VU1 code/data at the
+  first reserved-instruction stop.
+- `PS2X_VU1_ZEROW_DUMP=<s>` captures the first XGKICK after `<s>` seconds
+  whose GIF output sets Q = FLT_MAX (vertices with w = 0), or with
+  `PS2X_VU1_ZEROW_MODE=wild` the first one whose drawn vertices land far
+  off-screen. It writes the issuing run's start memory and registers, the
+  packet, the last 8,192 VIF1 commands with their TOPS/ITOP and payload
+  source addresses (`vu1_zw_vif.txt`), and all of RAM (`vu1_zw_*`).
+- `PS2X_GIF_MAXQ_LOG=1` reports which GIF path carried Q = FLT_MAX packets.
+- `PS2X_SPR_DMA_LOG=1` logs scratchpad DMA starts, destination-chain tags,
+  and dumps the first destination blocks (`spr_block_NN_<addr>.bin`).
+  `PS2X_PALETTE_LOG=<s>` logs the order of VIF1 reads and fromSPR writes in
+  the skinning-palette area.
+- `PS2X_MPEG_DUMP=1` saves the first served FMV pictures as PPM.
 - `tools/debug/vudis.py` disassembles VU micro code (upper and lower).
 
 
@@ -165,13 +211,32 @@ consistent).
 
 ## Rendering (open items)
 
-Fixes 9–11 above made the menus render properly
-(`install/screenshots/main-menu.png`, `choose-difficulty.png`). Still open:
-- A darker trapezoid panel behind the menus. It may be intended; needs a
-  reference capture to judge.
-- Parallel rasterization differs from serial by about one pixel (ps2recomp
-  tests "row-band parallel rasterization" and "batched triangles" fail by
-  2 bytes on MSVC). Minor, but it should be byte-identical.
+Fixes 9–11 and 14–16 above made the menus render properly. Still open:
+- **Skinned animation pose (Kratos's face on the loading screen).** With
+  fix 19 the palettes arrive, and the VU1 math checks out by hand against a
+  captured run. But once animation is applied, 97 of 105 palette matrices
+  are orthogonal with non-uniform scale (row lengths 0.22/0.20/0.19 and
+  0.50/0.45/0.42 instead of 0.1), and the VU1 skinning program
+  (dispatcher at 0x0/0x18/0x30, two-bone blend, bone slots = header.w low
+  and high 10 bits relative to ITOP) places vertices far off-screen. The
+  bind-pose frames are clean, so the fault is in the EE animation decode
+  (keyframe decompression or scale channels; likely another recompiler
+  instruction bug, MMI halfword or COP2). Next: find the code that writes the
+  scratchpad palette before the fromSPR chain (the destination tags sit at
+  SPR 0x0000; blocks of 420/248 qw go to 0x5068a0/0x508360,
+  0x5680a0/0x569b60 and similar), then check its instructions against the EE
+  manual the way the MMI permutes were checked.
+- The VIF leaves the w lane untouched for V3 unpacks and z/w for V2. PCSX2
+  (hardware-tested) writes w = the next element for V3 and x,y,x,y for V2.
+  Not yet changed; nothing seen depends on it so far.
+- The rasterizer drops the fractional part of XYOFFSET (`ofx >> 4`).
+  Unverified whether GoW2 uses one.
+- The first intro FMV frame has a smeared band (FFmpeg reports
+  "ac-tex damaged" on the first IPU drain); later frames decode cleanly.
+
+The ps2recomp test suite passes completely (525/525). The two GS tests that
+used to differ by a pixel between parallel and serial rasterization pass since
+the fill-rule fix: shared-edge pixels were drawn twice, in band order.
 
 ## Milestone 1: boot to gameplay
 

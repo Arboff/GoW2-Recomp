@@ -82,6 +82,16 @@ namespace
                         std::fwrite(ram, 1, 0x02000000u, f);
                         std::fclose(f);
                     }
+                    // The 16 KB scratchpad (0x70000000) holds hot data such as camera matrices.
+                    if (const uint8_t *spr = runtime->memory().getScratchpad())
+                    {
+                        std::snprintf(name, sizeof(name), "spr_%02d.bin", tick * 2);
+                        if (FILE *f = std::fopen(name, "wb"))
+                        {
+                            std::fwrite(spr, 1, 0x4000u, f);
+                            std::fclose(f);
+                        }
+                    }
                 }
             }
             // GOW2_PEEK=0x2D7950,0x2D7958 prints guest words (and the word they point to).

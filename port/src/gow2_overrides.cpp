@@ -80,6 +80,25 @@ namespace
                 std::fprintf(stderr, " peek %08x->%08x csr %llx->%llx", before, after,
                              static_cast<unsigned long long>(csrBefore), static_cast<unsigned long long>(csrAfter));
             std::fprintf(stderr, "\n");
+            // GOW2_TRACE_ARGDUMP=a3:64 prints the floats an argument register pointed to at entry.
+            static const std::pair<int, uint32_t> s_argDump = []() -> std::pair<int, uint32_t>
+            {
+                const char *p = std::getenv("GOW2_TRACE_ARGDUMP");
+                if (!p || p[0] != 'a' || p[1] < '0' || p[1] > '3')
+                    return {-1, 0u};
+                const char *colon = std::strchr(p, ':');
+                return {4 + (p[1] - '0'), colon ? static_cast<uint32_t>(std::strtoul(colon + 1, nullptr, 0)) : 64u};
+            }();
+            if (s_argDump.first >= 0)
+            {
+                const uint32_t addr = (s_argDump.first == 4 ? a0 : s_argDump.first == 5 ? a1 : s_argDump.first == 6 ? a2 : a3) & 0x01FFFFFFu;
+                for (uint32_t off = 0; off + 16u <= s_argDump.second && addr + off + 16u <= 0x02000000u; off += 16u)
+                {
+                    float v[4];
+                    std::memcpy(v, rdram + addr + off, sizeof(v));
+                    std::fprintf(stderr, "        [%08x] %11.5g %11.5g %11.5g %11.5g\n", addr + off, v[0], v[1], v[2], v[3]);
+                }
+            }
         }
     }
 

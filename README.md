@@ -24,7 +24,10 @@ FSR 1 upscaling).
   card) load from the disc and run on ps2recomp's IOP emulator. Data
   streams from both DVD layers.
 - **Menus**: language select → main menu → difficulty select, with the 3D
-  title scene, logo and text rendering.
+  title scene, logo and text rendering. Camera and geometry are now correct
+  (the "crooked flag" / skewed perspective was a recompiler bug in the EE's
+  MMI permute instructions), and the diagonal seams across full-screen
+  effects are gone.
 - **Input**: DualSense / DualShock 4 / DualShock 3 / Xbox controllers
   through SDL3 (rumble, lightbar), plus a rebindable keyboard.
 - **Presentation**: 4:3 / stretch / integer scaling, FSR 1 (EASU + RCAS),
@@ -39,16 +42,21 @@ Runtime fixes found along the way (ps2recomp bugs exposed by this game) are in
 `patches/ps2recomp/`, intended to go upstream: VU1 JR/JALR register timing,
 VU1 EFU opcode table, VIF V4-5 unpack, interrupt stacks overlapping the game
 heap, GS interrupts, IOP file I/O, DVD dual-layer reads, boot arguments,
-libpad2 pressure data, libmpeg Nodata callbacks, and rasterizer depth
-precision for multi-pass texturing.
+libpad2 pressure data, libmpeg Nodata callbacks, rasterizer depth precision
+for multi-pass texturing, MMI permutes (PEXEW, PROT3W, PEXCW, PEXEH, PEXCH,
+PINTH, PINTEH, PMULTH, 128-bit HI/LO), the GS top-left fill rule, XGKICK
+packets larger than 64 KB, libipu's default IPU tables, and scratchpad DMA
+destination-chain mode (how GoW2 delivers skinning matrices).
 
 ## What remains
 
 - **Reach gameplay**: after difficulty select the intro movie decodes but
   the game doesn't continue to the first level yet.
-- **Rendering**: GS mipmapping isn't implemented yet (menus don't use it;
-  gameplay will). The menu hatching artifacts are fixed (multi-pass depth
-  precision).
+- **Rendering**: skinned (animated) models are still wrong. Their bone
+  matrices now reach the GPU path, but the animated pose the game computes
+  comes out with bogus scale, so Kratos's face on the loading screen after
+  New Game renders as huge broken polygons. GS mipmapping isn't implemented
+  yet (menus don't use it; gameplay will).
 - **Performance**: menus run at ~5 of 50 frames/s. VU1 (the PS2's vector
   unit) is interpreted cycle by cycle and is the bottleneck; full speed needs
   VU1 microprogram recompilation.
