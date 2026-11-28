@@ -36,6 +36,25 @@ FetchContent_Declare(SDL3
     GIT_SHALLOW TRUE)
 FetchContent_MakeAvailable(SDL3)
 
+# --- GPU renderer (optional) -------------------------------------------------
+# A separate library, so the recompiled sources never see the Vulkan headers.
+option(GOW2_PARALLEL_GS "Build the GPU renderer (paraLLEl-GS, LGPL-3.0+; see tools/pgs_probe/README.md)" OFF)
+set(GOW2_PGS_DIR "${CMAKE_SOURCE_DIR}/build/third_party/parallel-gs" CACHE PATH "paraLLEl-GS checkout")
+add_library(gow2_gpu STATIC src/gs_gpu.cpp)
+target_include_directories(gow2_gpu PUBLIC src)
+target_link_libraries(gow2_gpu PUBLIC ps2_runtime)
+if(GOW2_PARALLEL_GS)
+    if(NOT EXISTS "${GOW2_PGS_DIR}/gs/gs_interface.hpp")
+        message(FATAL_ERROR "GOW2_PARALLEL_GS: paraLLEl-GS not found in ${GOW2_PGS_DIR} (see tools/pgs_probe/README.md)")
+    endif()
+    # paraLLEl-GS picks the static C runtime unless told otherwise; the game uses the DLL runtime.
+    set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>DLL")
+    set(PARALLEL_GS_STANDALONE ON CACHE BOOL "" FORCE)
+    add_subdirectory("${GOW2_PGS_DIR}" "${CMAKE_BINARY_DIR}/parallel-gs" EXCLUDE_FROM_ALL)
+    target_link_libraries(gow2_gpu PRIVATE parallel-gs)
+    target_compile_definitions(gow2_gpu PRIVATE GOW2_HAS_PARALLEL_GS=1)
+endif()
+
 # --- Game executable ---------------------------------------------------------
 file(GLOB GOW2_GENERATED_SOURCES CONFIGURE_DEPENDS "${GOW2_GENERATED_DIR}/*.cpp")
 list(LENGTH GOW2_GENERATED_SOURCES GOW2_GENERATED_COUNT)
@@ -56,7 +75,7 @@ add_executable(GoW2Recomp
 )
 
 target_include_directories(GoW2Recomp PRIVATE "${GOW2_GENERATED_DIR}" src)
-target_link_libraries(GoW2Recomp PRIVATE ps2_runtime gow2_common SDL3::SDL3-static)
+target_link_libraries(GoW2Recomp PRIVATE gow2_gpu ps2_runtime gow2_common SDL3::SDL3-static)
 if(WIN32)
     target_link_libraries(GoW2Recomp PRIVATE dbghelp winmm dxgi psapi)
 endif()

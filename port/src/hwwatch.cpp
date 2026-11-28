@@ -1,12 +1,15 @@
 #include "hwwatch.h"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
 #include <string>
 #include <thread>
+#include <vector>
 
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
@@ -37,6 +40,20 @@ namespace gow2::hwwatch
             std::atomic<bool> active{false};
         };
         Watch g_watch;
+
+        // GOW2_WATCH_HISTORY=<n>: with a match word, also keep the last n writes and print them when it appears.
+        struct Record
+        {
+            uint32_t offset = 0;
+            uint32_t value[4] = {};
+            // Guest state of the dispatched EE thread: exact, unlike host call sites in an optimized build.
+            uint32_t pc = 0, ra = 0, v0 = 0, s0 = 0, s1 = 0, t5 = 0, sp = 0, savedRa = 0;
+            void *frames[kMaxFrames] = {};
+            int count = 0;
+        };
+        std::vector<Record> g_history;
+        size_t g_historyNext = 0;
+        std::mutex g_historyMutex;
 
         struct Pending
         {
@@ -122,6 +139,22 @@ namespace gow2::hwwatch
                 {
                     uint8_t *aligned = g_watch.rdram + ((t_pending.address - g_watch.rdram) & ~15ll);
                     std::memcpy(value, aligned, sizeof(value));
+                    if (!g_history.empty())
+                    {
+                        std::lock_guard<std::mutex> lock(g_historyMutex);
+                        Record &r = g_history[g_historyNext++ % g_history.size()];
+                        r.offset = static_cast<uint32_t>(t_pending.address - g_watch.rdram);
+                        std::memcpy(r.value, value, sizeof(value));
+                        std::memcpy(r.frames, t_pending.frames, sizeof(r.frames));
+                        r.count = t_pending.count;
+                        uint32_t regs[7] = {};
+                        if (guestRegisters(regs))
+                        {
+                            r.pc = regs[0], r.ra = regs[1], r.v0 = regs[2];
+                            r.s0 = regs[3], r.s1 = regs[4], r.t5 = regs[5], r.sp = regs[6];
+                            std::memcpy(&r.savedRa, g_watch.rdram + (r.sp & 0x01FFFFF8u), sizeof(r.savedRa));
+                        }
+                    }
                     if (g_watch.match && value[0] != g_watch.match && value[1] != g_watch.match && value[2] != g_watch.match &&
                         value[3] != g_watch.match)
                         t_pending.report = false;
@@ -129,6 +162,23 @@ namespace gow2::hwwatch
                 if (t_pending.report)
                 {
                     const int hit = ++g_watch.hits;
+                    if (!g_history.empty())
+                    {
+                        std::lock_guard<std::mutex> lock(g_historyMutex);
+                        for (size_t k = g_historyNext > g_history.size() ? g_historyNext - g_history.size() : 0;
+                             k < g_historyNext; ++k)
+                        {
+                            const Record &r = g_history[k % g_history.size()];
+                            std::string path;
+                            for (int i = 0; i < std::min(r.count, 3); ++i)
+                                path += (i ? " <- " : "") + nameOf(r.frames[i]);
+                            std::fprintf(stderr,
+                                         "[hwhistory] 0x%07x now %08x %08x %08x %08x  guest pc=%06x ra=%06x v0=%08x s0=%08x s1=%08x t5=%08x sp=%08x [sp]=%08x  by %s\n",
+                                         r.offset, r.value[0], r.value[1], r.value[2], r.value[3], r.pc, r.ra, r.v0, r.s0,
+                                         r.s1, r.t5, r.sp, r.savedRa, path.c_str());
+                        }
+                        g_watch.active = false;
+                    }
                     std::string stack;
                     for (int i = 0; i < t_pending.count; ++i)
                         stack += (i ? " <- " : "") + nameOf(t_pending.frames[i]);
@@ -156,6 +206,8 @@ namespace gow2::hwwatch
         const uint32_t bytes = (end && *end == ',') ? static_cast<uint32_t>(std::strtoul(end + 1, &end, 0)) : 4u;
         const double after = (end && *end == ',') ? std::strtod(end + 1, &end) : 0.0;
         g_watch.match = (end && *end == ',') ? static_cast<uint32_t>(std::strtoul(end + 1, &end, 0)) : 0u;
+        if (const char *history = std::getenv("GOW2_WATCH_HISTORY"))
+            g_history.resize(std::max(1, std::atoi(history)));
 
         const std::string exeDir = gow2::toUtf8(gow2::platform::executableDir());
         SymSetOptions(SYMOPT_UNDNAME | SYMOPT_DEFERRED_LOADS);

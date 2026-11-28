@@ -7,6 +7,8 @@
 // cutscene skip).
 #include "game_overrides.h"
 #include "overlay.h"
+#include "hwwatch.h"
+#include "ps2_host_hooks.h"
 #include "ps2_runtime.h"
 #include "ps2_runtime_macros.h"
 
@@ -244,3 +246,15 @@ namespace
 }
 
 PS2_REGISTER_GAME_OVERRIDE("God of War II (SCES-54206)", "SCES_542.06", kEntryPoint, kElfCrc32, &applyGow2Pal)
+
+bool gow2::hwwatch::guestRegisters(uint32_t (&out)[7])
+{
+    const R5900Context *ee = ps2x::host::liveEeContext().load(std::memory_order_relaxed);
+    if (!ee)
+        return false;
+    constexpr int registers[6] = {31, 2, 16, 17, 13, 29}; // ra, v0, s0, s1, t5, sp
+    out[0] = ee->pc;
+    for (int k = 0; k < 6; ++k)
+        std::memcpy(&out[k + 1], &ee->r[registers[k]], sizeof(uint32_t));
+    return true;
+}

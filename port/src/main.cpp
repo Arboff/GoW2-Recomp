@@ -12,6 +12,7 @@
 
 #include "gow2/paths.h"
 #include "gow2/settings.h"
+#include "gs_gpu.h"
 
 #include "ps2_host_hooks.h"
 #include "ps2_runtime.h"
@@ -248,6 +249,25 @@ int main(int argc, char **argv)
         video.present = &gow2::video::present;
         video.onShutdown = &gow2::video::onShutdown;
         ps2x::host::setVideoHooks(video);
+
+        const char *rendererOverride = std::getenv("GOW2_RENDERER");
+        const bool wantGpu = rendererOverride ? std::string(rendererOverride) == "gpu"
+                                              : settings.renderer == gow2::Renderer::Gpu;
+        if (wantGpu)
+        {
+            ps2x::host::GraphicsHooks graphics;
+            graphics.createRasterBackend = [](const GSRegisters *privRegs, void *) -> std::unique_ptr<GSRasterBackend>
+            {
+                std::string error;
+                auto backend = gow2::gpu::createBackend(privRegs, error);
+                if (backend)
+                    gow2::overlay::setRendererName("GPU (paraLLEl-GS)");
+                else
+                    std::fprintf(stderr, "[gpu] %s; using the software renderer\n", error.c_str());
+                return backend;
+            };
+            ps2x::host::setGraphicsHooks(graphics);
+        }
 
         // --- Disc and storage -----------------------------------------------
         // cdrom0: reads go to the user's ISO; loose files (IRX, TOC) come from

@@ -18,6 +18,12 @@ namespace gow2
         Integer,   // largest integer multiple of the source size
     };
 
+    enum class Renderer
+    {
+        Software,  // the runtime's CPU rasterizer
+        Gpu,       // paraLLEl-GS, in builds configured with GOW2_PARALLEL_GS
+    };
+
     enum class UpscaleFilter
     {
         Nearest,
@@ -52,6 +58,7 @@ namespace gow2
         bool fullscreen = false;
         bool vsync = true;
         int fpsCap = 60;                 // host presentation cap; 0 = uncapped
+        Renderer renderer = Renderer::Software; // GOW2_RENDERER=gpu|software overrides it
         AspectMode aspect = AspectMode::Original;
         UpscaleFilter filter = UpscaleFilter::Fsr1;
         float fsrSharpness = 0.25f;      // RCAS: 0 = sharpest, 2 = softest

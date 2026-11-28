@@ -19,9 +19,12 @@ namespace gow2::overlay
     {
         constexpr size_t kHistory = 120;
         constexpr double kSampleSeconds = 0.5;
+        constexpr float kRateWindowMs = 2000.0f; // the frame rate covers the frames of about this long
+        constexpr size_t kVblankSamples = 4;     // the vblank rate covers this many samples (about 2 s)
 
         bool g_visible = std::getenv("GOW2_OVERLAY") != nullptr;
         const std::atomic<uint64_t> *g_vsync = nullptr;
+        std::atomic<const char *> g_renderer{"software"};
 
         // Written by the game thread only, read by the main thread. A torn read would at worst show one
         // slightly wrong bar, so plain atomics are enough.
@@ -29,16 +32,41 @@ namespace gow2::overlay
         std::array<std::atomic<float>, kHistory> g_frameMs{};
         std::chrono::steady_clock::time_point g_lastFlip{};
 
+        struct VblankSample
+        {
+            std::chrono::steady_clock::time_point time{};
+            uint64_t count = 0;
+        };
+
         struct Display
         {
             std::chrono::steady_clock::time_point sampled{};
             uint64_t flips = 0;
-            uint64_t vblanks = 0;
+            double stalledSeconds = 0.0;
+            std::array<VblankSample, kVblankSamples> vblankSamples{};
+            size_t nextVblankSample = 0;
             float fps = 0.0f;
             float vblankRate = 0.0f;
             perf::SystemStats stats;
         };
         Display g_display;
+
+        // Frames per second over the most recent frame times. Counting flips per sample would only give steps
+        // of 2 fps, far too coarse when the game runs at a few frames per second.
+        float recentFrameRate(uint64_t flips)
+        {
+            float total = 0.0f;
+            uint32_t frames = 0;
+            for (uint64_t back = 1; back <= std::min<uint64_t>(flips, kHistory) && total < kRateWindowMs; ++back)
+            {
+                const float ms = g_frameMs[(flips - back) % kHistory].load(std::memory_order_relaxed);
+                if (ms <= 0.0f)
+                    break;
+                total += ms;
+                ++frames;
+            }
+            return total > 0.0f ? 1000.0f * static_cast<float>(frames) / total : 0.0f;
+        }
 
         void resample()
         {
@@ -48,14 +76,26 @@ namespace gow2::overlay
                 return;
             const uint64_t flips = g_flips.load(std::memory_order_relaxed);
             const uint64_t vblanks = g_vsync ? g_vsync->load(std::memory_order_relaxed) : 0u;
-            if (g_display.sampled.time_since_epoch().count() != 0 && seconds < 2.0)
+            const bool continuing = g_display.sampled.time_since_epoch().count() != 0 && seconds < 2.0;
+            g_display.stalledSeconds = continuing && flips == g_display.flips ? g_display.stalledSeconds + seconds : 0.0;
+            // No new frame for two seconds: the game has stopped.
+            g_display.fps = g_display.stalledSeconds < 2.0 ? recentFrameRate(flips) : 0.0f;
+            if (!continuing)
             {
-                g_display.fps = static_cast<float>((flips - g_display.flips) / seconds);
-                g_display.vblankRate = static_cast<float>((vblanks - g_display.vblanks) / seconds);
+                g_display.vblankSamples = {};
+                g_display.nextVblankSample = 0;
             }
+            VblankSample &oldest = g_display.vblankSamples[g_display.nextVblankSample];
+            const VblankSample &first = oldest.time.time_since_epoch().count() != 0
+                                            ? oldest
+                                            : g_display.vblankSamples[0];
+            if (first.time.time_since_epoch().count() != 0)
+                g_display.vblankRate = static_cast<float>(
+                    (vblanks - first.count) / std::chrono::duration<double>(now - first.time).count());
+            oldest = {now, vblanks};
+            g_display.nextVblankSample = (g_display.nextVblankSample + 1) % kVblankSamples;
             g_display.sampled = now;
             g_display.flips = flips;
-            g_display.vblanks = vblanks;
             g_display.stats = perf::sample();
         }
 
@@ -74,6 +114,8 @@ namespace gow2::overlay
     }
 
     void setVSyncCounter(const std::atomic<uint64_t> *counter) { g_vsync = counter; }
+
+    void setRendererName(const char *name) { g_renderer.store(name, std::memory_order_relaxed); }
 
     void frameFlipped()
     {
@@ -118,7 +160,8 @@ namespace gow2::overlay
 
         std::vector<std::string> lines;
         lines.push_back(format("FPS %.1f    vblank %.1f/s    window %d fps", g_display.fps, g_display.vblankRate, GetFPS()));
-        lines.push_back(format("Frame avg %.1f ms    worst %.1f ms", average, worst));
+        lines.push_back(format("Last %zu frames: avg %.1f ms    worst %.1f ms", count, average, worst));
+        lines.push_back(format("Renderer: %s", g_renderer.load(std::memory_order_relaxed)));
         lines.push_back(format("CPU %.0f%%    %.2f of %u cores", s.cpuPercent, s.coresBusy, s.logicalCores));
         std::string threads = " ";
         for (size_t i = 0; i < std::min<size_t>(s.threads.size(), 4); ++i)

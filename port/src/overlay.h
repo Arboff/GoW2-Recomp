@@ -11,6 +11,9 @@ namespace gow2::overlay
     void setVSyncCounter(const std::atomic<uint64_t> *counter);
     // Called on the game thread each time the game presents a new frame.
     void frameFlipped();
+    // The GS renderer in use, shown in the monitor. Defaults to the software renderer.
+    void setRendererName(const char *name);
+
     void toggle();
     // Draws over the current raylib frame (main thread, between BeginDrawing and EndDrawing).
     void draw();

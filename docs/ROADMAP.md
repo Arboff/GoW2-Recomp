@@ -14,7 +14,9 @@
 | Rebindable keyboard | working |
 | Presentation: 4:3 / stretch / integer, FSR 1 EASU + RCAS, fullscreen | working |
 | Performance monitor (F3) | working |
-| Frame rate | about 2 FPS in combat on a 24-thread CPU; VU1 interpretation is ~77% of the game thread, the software GS the next limit (see Profiling) |
+| VU1 recompiler (Windows x64) | working; matches the interpreter on random programs and in game (see VU1 recompiler) |
+| GPU renderer (paraLLEl-GS, optional) | working through the intro and first-level combat (see GPU renderer) |
+| Frame rate | 18-21 FPS in combat with the GPU renderer (about 4 with software); the game thread is the limit |
 | Audio | generated, but at emulation speed |
 
 ## Bring-up log (2026-11-27)
@@ -179,6 +181,28 @@ are in `config/gow2_sces54206.toml.in`.
     the next vblank and two events could merge into one. The interrupt is now
     delivered about 200 µs after the event, with the vblank poll as a backup.
 
+25. **`sceIpuInit` ran another game's code.** ps2recomp's stub called
+    `setD4_CHCR` at a hard-coded address, `0x126428`, taken from some other
+    game. In GoW2 that is the middle of a drawing routine, so when the movie
+    player set up the IPU after New Game, that routine ran with leftover
+    registers and corrupted the display list being built: the frame's FINISH
+    block got a garbage length and the DMA chain ran off into data. The
+    software front end survived it (it parses each packet on its own);
+    paraLLEl-GS kept reading the junk and swallowed every later FINISH, so
+    the game froze after difficulty select. The stub now writes D4_CHCR
+    itself, as libipu does.
+
+    How it was found: VIF command history → the DMA tag walk (tag #1035 had
+    length 37,559) → `GOW2_WATCH` on the packet builder's write pointer, with
+    its guest registers per write (`GOW2_WATCH_HISTORY`) → the pointer was
+    moved by code running on the runtime's callback stack → the callback log
+    showed an HLE call to `0x126428`.
+
+    Same class, still open: the `sceMpegCreate`/`Reset`/`ClearRefBuff` stubs
+    write libmpeg globals at another game's addresses. In GoW2 those are all
+    inside game code, where nothing reads them as data, so it does no harm
+    for now. Distrust any fixed guest address in a ps2recomp stub.
+
 How the menu works (useful for later UI work): pad state →
 `0x157868` accumulates pressed/released edges → `0x157570` matches the
 movie's button bindings → `0x1534F8` queues the action → `0x153590` →
@@ -195,7 +219,10 @@ Debug switches (environment variables) built in for the next steps:
 to wrap guest functions, `GOW2_SCREENSHOT` (frame dumps), `GOW2_AUTOPRESS`,
 `GOW2_INPUT_LOG`, plus runtime-side `PS2X_RPC_LOG` (`=all` adds every call
 with its send words), `PS2X_IOMAN_LOG`, `PS2X_CDVD_LOG` (`=all`),
-`PS2X_IRQ_LOG`, `PS2X_GUEST_MALLOC_LOG`, `GOW2_PROFILE` (sampling
+`PS2X_IRQ_LOG`, `PS2X_GUEST_MALLOC_LOG`, `GOW2_WATCH` (memory write
+watchpoint; with a match word, `GOW2_WATCH_HISTORY=<n>` prints the last n
+writes with guest pc and registers), `GOW2_GPU_LOG` (GPU renderer GIF-path
+checks), `GOW2_PROFILE` (sampling
 profiler), `PS2X_GS_THREADS=1` (serial GS rasterization), `PS2X_GS_ASYNC=0`
 (draw on the EE thread).
 
@@ -276,6 +303,92 @@ So a VU1 recompiler comes first, then the GS: a GPU renderer is the real
 answer there (the CPU rasterizer keeps its worker threads mostly idle while
 one GS thread does the setup).
 
+### Combat with the VU1 recompiler (2026-11-28, same machine, dev build)
+
+225-255 ms per frame (F3 monitor, average of the last 120 frames). The older
+"about 2 FPS" came from the monitor's coarse counter (fixed since), so don't
+compare the two numbers directly. `GOW2_PROFILE=400,40`:
+
+- **GS thread: 100% busy.** `DrawSprite` (mostly full-screen effect passes)
+  ~51%, `DrawTriangle` ~26%, texture uploads ~16%; page tracking (`spanMask`,
+  `anyPage`) is ~15%. These overlap.
+- **Game thread: blocked 78% of the time** in `GSCpuBackend::Enqueue`
+  waiting for room in the GS queue. Its own work is about 50 ms per frame:
+  roughly 19 ms game code, IOP and other, 11 ms VU1, 10 ms VIF1 unpacking and
+  10 ms GIF decoding. VU1 may be undercounted: the recompiled code has no
+  unwind data, so the profiler can't walk through it.
+
+So the order is: a GPU GS renderer, then VU1 + VIF1 on their own thread. With
+both, each thread would have roughly 20 ms of work per frame in this scene.
+That is an estimate from one profiled scene in the dev build, not a
+measurement.
+
+## GPU renderer (paraLLEl-GS)
+
+`port/src/gs_gpu.cpp` is a `GSRasterBackend` that consumes the raw GIF stream
+(`UsesRawGif`): the runtime passes it every packet per GIF path, register
+writes made by HLE stubs, and routes SIGNAL/FINISH/LABEL back from it. In
+that mode the runtime turns off the shortcuts that write GS memory directly,
+and VIF1 passes split PATH2 IMAGE data through unwrapped. Presentation
+copies paraLLEl-GS's scanout back to the CPU and shows it in the existing
+window. Setup: `tools/pgs_probe/README.md`; build with
+`-DGOW2_PARALLEL_GS=ON`; select with `renderer = gpu` or `GOW2_RENDERER=gpu`.
+
+It differs from the software front end in one important way: it keeps each
+GIF path's position across packets, so a malformed packet desynchronizes
+everything after it (the software front end parses each packet on its own).
+`GOW2_GPU_LOG=1` reports packets that leave a path in the middle of a tag.
+
+Not yet done: its own thread (its CPU work, about 12% of the game thread,
+runs on the game thread), higher internal resolution (SSAA), mipmaps are
+handled by paraLLEl-GS, `ClearFramebuffer` and single-pixel VRAM writes from
+HLE stubs are unimplemented or slow (GoW2 uses neither in the tested parts).
+
+## VU1 recompiler
+
+`ps2xRuntime/src/lib/vu/ps2_vu1_jit.cpp` translates VU1 microprograms to
+x86-64 at run time (GoW2 swaps overlay code, so ahead-of-time translation
+doesn't fit), cached by a hash of the 16 KB code image. It keeps the
+interpreter's pipeline timing (stalls, MAC/clip flag latency, Q and P,
+XGKICK progress) and all four MAC flag nibbles. Images that read the status
+flags, or put a branch or E bit in a delay slot, stay interpreted (GoW2 has
+none), as does any run with a reduced cycle budget or a VU1 debug switch.
+
+- `PS2X_VU1_JIT=0` turns it off.
+- `PS2X_VU1_VERIFY=1` runs each program through both and reports differences;
+  `PS2X_VU1_VERIFY_DUMP=1` saves failing runs for `vu1replay --diff`
+  (see `tools/vu1replay`).
+- `ps2x_tests` compares 4,000 random programs; `PS2X_VU1_FUZZ=<n>[,<seed>]`
+  runs more and shrinks any failure.
+
+What the comparisons found, all fixed:
+
+- The overflow flag matters: GoW2's back-face test compares the whole MAC
+  register with `FMEQ`, and its cross product overflows on far off-screen
+  vertices.
+- A multiply-add must take sign, saturation and underflow from the exact
+  result, as the interpreter does.
+- Interpreter bugs: an upper result "written" to vf0 reached the lower
+  instruction; `OPMSUB`/`OPMULA` only waited for the lanes they write; it ran
+  without flush-to-zero; release builds (`/fp:fast`) could fuse VU
+  multiply-adds into one rounding.
+
+Open: register unwind data for the recompiled code (for the profiler, and so
+an exception inside a helper can unwind).
+
+### Combat with the GPU renderer (2026-11-28, same machine, dev build)
+
+47-56 ms per frame (18-21 FPS). The game thread is 88-100% busy; the process
+uses about 1.2 of 24 threads. Game thread, `GOW2_PROFILE=150,40`:
+
+- `sceDmaSend` -> VIF1 is ~63%: VU1 programs ~39% of the thread, including
+  XGKICK into paraLLEl-GS (~15%), and `processVIF1Data` itself (UNPACK,
+  handled one lane at a time) ~18%.
+- The rest: game code, EE timers (`advanceEeTimers` ~4%), the IOP.
+
+Next: a faster UNPACK, then VU1 + VIF1 on their own thread, then the GPU
+renderer's CPU work on another.
+
 ## Audio (later priority)
 
 Sound is produced: the IOP's SPU2 mix (`PS2X_AUDIO_CAPTURE=out.wav`) has real
@@ -299,7 +412,7 @@ camera, skinned models (Kratos's face) and level geometry. Still open:
 - The first intro FMV frame has a smeared band (FFmpeg reports
   "ac-tex damaged" on the first IPU drain); later frames decode cleanly.
 
-The ps2recomp test suite passes completely (528/528). The two GS tests that
+The ps2recomp test suite passes completely (529/529). The two GS tests that
 used to differ by a pixel between parallel and serial rasterization pass since
 the fill-rule fix: shared-edge pixels were drawn twice, in band order.
 
@@ -307,7 +420,8 @@ the fill-rule fix: shared-edge pixels were drawn twice, in band order.
 
 Remaining from this milestone:
 
-1. Performance: VU1 microprogram recompiler, then the GS (see Profiling).
+1. Performance: a GPU GS renderer, then VU1 on its own thread (see
+   Profiling). The VU1 recompiler is done.
 2. PAL video timing: the runtime sends vblank at 60 Hz even for PAL; this
    game expects 50 Hz.
 3. GS mipmapping is not implemented (MIPTBP is stored but only level 0 is
@@ -321,22 +435,19 @@ Remaining from this milestone:
 
 ## Milestone 2: playable
 
-- VU1 microcode performance. GoW2 is VU1-heavy, and the runtime currently
-  interprets VU1. That is the main performance risk.
+- Performance. GoW2 is VU1-heavy (now recompiled); the software GS is the
+  main limit.
 - Audio (SPU2 via `989NOMID.IRX` / `LIBSD.IRX`), FMV (IPU/MPEG via FFmpeg).
 - Memory cards (`%APPDATA%\GoW2Recomp\memcards`).
 
 ## Milestone 3: PC enhancements
 
 ### Higher internal resolution (4K)
-The current GS backend is a CPU rasterizer that draws into a 640×512 PS2
-framebuffer, so it can't render above native resolution. Real 4K needs a
-**GPU GS renderer**: GS primitives become Vulkan/D3D12 (or OpenGL)
-draws into render targets scaled by `internal_resolution_scale`, the way
-PCSX2's hardware renderer works. That brings the usual upscaling problems
-(half-pixel offsets, post-processing that samples the framebuffer, depth
-effects), and each needs a GoW2-specific fix.
-`internal_resolution_scale` in the INI is reserved for this.
+Both renderers draw at the PS2's native resolution into a 640x512 host
+frame. paraLLEl-GS (see GPU renderer above) also supports 2x-16x
+supersampling with a higher-resolution scanout; wiring that up, with a larger
+host frame, is the route to a sharper picture. Whether it reaches true 4K is
+unverified. `internal_resolution_scale` in the INI is reserved for this.
 
 ### FSR
 FSR 1 already runs on the final image. Once the GPU renderer exists, FSR

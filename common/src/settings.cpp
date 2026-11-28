@@ -123,6 +123,7 @@ namespace gow2
                     else if (key == "fullscreen") s.fullscreen = toBool(val);
                     else if (key == "vsync") s.vsync = toBool(val);
                     else if (key == "fps_cap") s.fpsCap = std::max(0, std::stoi(val));
+                    else if (key == "renderer") s.renderer = lower(val) == "gpu" ? Renderer::Gpu : Renderer::Software;
                     else if (key == "aspect")
                     {
                         const std::string l = lower(val);
@@ -183,13 +184,15 @@ namespace gow2
             << "vsync = " << (s.vsync ? "true" : "false") << "\n"
             << "; Host presentation cap. 0 = uncapped. Game logic still runs at the PS2's 50/60 Hz.\n"
             << "fps_cap = " << s.fpsCap << "\n"
+            << "; software | gpu (paraLLEl-GS, in builds that include it)\n"
+            << "renderer = " << (s.renderer == Renderer::Gpu ? "gpu" : "software") << "\n"
             << "; original (4:3) | stretch | integer\n"
             << "aspect = " << aspectName(s.aspect) << "\n"
             << "; nearest | bilinear | fsr1\n"
             << "filter = " << filterName(s.filter) << "\n"
             << "; FSR 1 RCAS sharpening, 0.0 = sharpest .. 2.0 = softest\n"
             << "fsr_sharpness = " << s.fsrSharpness << "\n"
-            << "; Needs the GPU GS renderer (not implemented yet). Ignored for now.\n"
+            << "; Reserved: higher resolution isn't wired up yet (both renderers draw at native size).\n"
             << "internal_resolution_scale = " << s.internalResolutionScale << "\n"
             << "widescreen = " << (s.widescreen ? "true" : "false") << "\n\n";
 

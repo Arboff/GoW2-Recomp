@@ -26,6 +26,13 @@ FSR 1 upscaling).
   through SDL3 (rumble, lightbar), plus a rebindable keyboard.
 - **Presentation**: 4:3 / stretch / integer scaling, FSR 1 (EASU + RCAS),
   borderless fullscreen.
+- **GPU renderer** (optional): the PS2's graphics chip emulated in Vulkan
+  compute with [paraLLEl-GS](https://github.com/Arntzen-Software/parallel-gs).
+  It plays the intro and the first level's combat correctly. See
+  `tools/pgs_probe/README.md` to add it, then set `renderer = gpu`.
+- **VU1 recompiler**: the PS2's vector-unit microprograms are translated to
+  native x86-64 as the game uploads them (Windows x64). It matches the
+  interpreter bit for bit on 120,000 random test programs.
 - **Performance monitor** (F3): game FPS, frame times, CPU per thread, RAM and
   GPU memory.
 - **Debug tooling**: sampling profiler, memory watchpoints, offline GPU and
@@ -34,7 +41,10 @@ FSR 1 upscaling).
 
 Runtime fixes found along the way (ps2recomp bugs exposed by this game) are in
 `patches/ps2recomp/`, intended to go upstream: 35 EE instruction
-translations, VU1 JR/JALR register timing and EFU opcodes, VIF V4-5 unpack,
+translations, VU1 JR/JALR register timing and EFU opcodes, VU upper results
+written to vf0 leaking into the lower instruction, `OPMSUB`/`OPMULA` hazard
+lanes, VU denormals and fast-math rounding, `sceIpuInit` calling a
+hard-coded address from another game, VIF V4-5 unpack,
 long DMA chains cut off after 4,096 tags, GS interrupt delivery, interrupt
 stacks overlapping the game heap, IOP file I/O, DVD dual-layer reads, boot
 arguments, libpad2 pressure data, libmpeg and libipu behaviour, rasterizer
@@ -47,16 +57,29 @@ camera and all animation came out skewed.
 
 ## What remains
 
-- **Performance** (top priority): about 2 FPS in combat. VU1 (the PS2's
-  vector unit) is interpreted instruction by instruction and takes most of the
-  time; a VU1 recompiler is next. After that, the software renderer of the
-  PS2's GPU is the limit and needs a hardware (GPU) renderer.
+- **Performance** (top priority): 18-21 FPS in combat with the GPU renderer
+  (47-56 ms per frame; about 4 FPS with the software renderer). The target is
+  a solid 50. The game's main thread is now the limit: VU1, unpacking VU1's
+  data and the game code run one after another on it. Next: faster unpacking,
+  then VU1 and the GPU renderer's CPU work on their own cores.
 - **PAL timing**: the emulated screen refresh runs at 60 Hz instead of 50 Hz.
 - **Rendering**: GS mipmapping isn't implemented yet.
 - **Audio**: sound is generated but plays at the emulator's speed.
 - **Later, PC enhancements**: higher internal resolution (4K), ultrawide for
   the gameplay camera only (menus and cutscenes stay 4:3), higher frame rates.
 - **USA release** (SCUS-97481): needs its hash and config.
+
+## Test machine
+
+Development and all performance figures in this README are from this PC, with
+the development build:
+
+| Part | Spec |
+|------|------|
+| CPU | AMD Ryzen 9 5900X (12 cores, 24 threads) |
+| GPU | NVIDIA GeForce RTX 5070 Ti, 16 GB (driver 621.40) |
+| RAM | 16 GB (2 × 8 GB, 2400 MT/s) |
+| OS | Windows 11 Pro (build 26300) |
 
 ## Bring your own ISO
 
@@ -146,6 +169,7 @@ patches/     ps2recomp changes: host hooks + runtime fixes (meant to go upstream
 docs/        ROADMAP.md (status, bring-up log, debug switches), RESEARCH.md
 scripts/     build.ps1
 tools/debug/ RAM-dump and UI-script analysis helpers (Python)
+tools/pgs_probe/  GPU renderer: how to fetch paraLLEl-GS, and a GPU check
 external/    ps2recomp (git submodule)
 ```
 
