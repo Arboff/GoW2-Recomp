@@ -690,11 +690,62 @@ index 0baa4ca..9397563 100644
                cpuCore(memory),
                imports(memory),
                loadcore(memory, imports)
+diff --git a/ps2xRecomp/src/lib/instruction_translator.cpp b/ps2xRecomp/src/lib/instruction_translator.cpp
+index 7684097..afa3b69 100644
+--- a/ps2xRecomp/src/lib/instruction_translator.cpp
++++ b/ps2xRecomp/src/lib/instruction_translator.cpp
+@@ -195,10 +195,12 @@ namespace ps2recomp
+             return genWrite(16, fmt::format("ADD32(GPR_U32(ctx, {}), {})", inst.rs, inst.simmediate), fmt::format("(uint16_t)GPR_U32(ctx, {})", inst.rt)) + ";";
+         case OPCODE_SW:
+             return genWrite(32, fmt::format("ADD32(GPR_U32(ctx, {}), {})", inst.rs, inst.simmediate), fmt::format("GPR_U32(ctx, {})", inst.rt)) + ";";
++        // LQ/SQ/LQC2/SQC2 ignore the low four address bits (the EE forces quadword alignment). Games rely
++        // on it, e.g. "lq a,0(p); lq b,16(p); mtsab p; qfsrv" to read 16 unaligned bytes.
+         case OPCODE_LQ:
+-            return fmt::format("SET_GPR_VEC(ctx, {}, {});", inst.rt, genRead(128, fmt::format("ADD32(GPR_U32(ctx, {}), {})", inst.rs, inst.simmediate)));
++            return fmt::format("SET_GPR_VEC(ctx, {}, {});", inst.rt, genRead(128, fmt::format("(ADD32(GPR_U32(ctx, {}), {}) & ~0xFu)", inst.rs, inst.simmediate)));
+         case OPCODE_SQ:
+-            return genWrite(128, fmt::format("ADD32(GPR_U32(ctx, {}), {})", inst.rs, inst.simmediate), fmt::format("GPR_VEC(ctx, {})", inst.rt)) + ";";
++            return genWrite(128, fmt::format("(ADD32(GPR_U32(ctx, {}), {}) & ~0xFu)", inst.rs, inst.simmediate), fmt::format("GPR_VEC(ctx, {})", inst.rt)) + ";";
+         case OPCODE_LD:
+             return fmt::format("SET_GPR_U64(ctx, {}, {});", inst.rt, genRead(64, fmt::format("ADD32(GPR_U32(ctx, {}), {})", inst.rs, inst.simmediate)));
+         case OPCODE_SD:
+@@ -211,9 +213,9 @@ namespace ps2recomp
+                 inst.rt,
+                 genWrite(32, fmt::format("ADD32(GPR_U32(ctx, {}), {})", inst.rs, inst.simmediate), "bits"));
+         case OPCODE_LDC2:
+-            return fmt::format("ctx->vu0_vf[{}] = _mm_castsi128_ps({});", inst.rt, genRead(128, fmt::format("ADD32(GPR_U32(ctx, {}), {})", inst.rs, inst.simmediate)));
++            return fmt::format("ctx->vu0_vf[{}] = _mm_castsi128_ps({});", inst.rt, genRead(128, fmt::format("(ADD32(GPR_U32(ctx, {}), {}) & ~0xFu)", inst.rs, inst.simmediate)));
+         case OPCODE_SDC2:
+-            return genWrite(128, fmt::format("ADD32(GPR_U32(ctx, {}), {})", inst.rs, inst.simmediate), fmt::format("_mm_castps_si128(ctx->vu0_vf[{}])", inst.rt)) + ";";
++            return genWrite(128, fmt::format("(ADD32(GPR_U32(ctx, {}), {}) & ~0xFu)", inst.rs, inst.simmediate), fmt::format("_mm_castps_si128(ctx->vu0_vf[{}])", inst.rt)) + ";";
+         case OPCODE_DADDI:
+             return fmt::format(
+                 "{{ int64_t src = (int64_t)GPR_S64(ctx, {}); "
 diff --git a/ps2xRecomp/src/lib/mmi_translation_helpers.cpp b/ps2xRecomp/src/lib/mmi_translation_helpers.cpp
-index aa2c32f..ccfcf8b 100644
+index aa2c32f..10d207b 100644
 --- a/ps2xRecomp/src/lib/mmi_translation_helpers.cpp
 +++ b/ps2xRecomp/src/lib/mmi_translation_helpers.cpp
-@@ -105,9 +105,9 @@ namespace ps2recomp
+@@ -81,7 +81,8 @@ namespace ps2recomp
+         switch (subfunc)
+         {
+         case MMI1_PABSW:
+-            return fmt::format("SET_GPR_VEC(ctx, {}, PS2_PABSW(GPR_VEC(ctx, {})));", rd, rs);
++            // PABSW rd, rt; abs(INT32_MIN) saturates to INT32_MAX.
++            return fmt::format("SET_GPR_VEC(ctx, {}, _mm_min_epu32(_mm_abs_epi32(GPR_VEC(ctx, {})), _mm_set1_epi32(0x7FFFFFFF)));", rd, rt);
+         case MMI1_PCEQW:
+             return fmt::format("SET_GPR_VEC(ctx, {}, PS2_PCEQW(GPR_VEC(ctx, {}), GPR_VEC(ctx, {})));", rd, rs, rt);
+         case MMI1_PMINW:
+@@ -89,7 +90,8 @@ namespace ps2recomp
+         case MMI1_PADSBH:
+             return translatePADSBH(inst);
+         case MMI1_PABSH:
+-            return fmt::format("SET_GPR_VEC(ctx, {}, PS2_PABSH(GPR_VEC(ctx, {})));", rd, rs);
++            // PABSH rd, rt; abs(INT16_MIN) saturates to INT16_MAX.
++            return fmt::format("SET_GPR_VEC(ctx, {}, _mm_min_epu16(_mm_abs_epi16(GPR_VEC(ctx, {})), _mm_set1_epi16(0x7FFF)));", rd, rt);
+         case MMI1_PCEQH:
+             return fmt::format("SET_GPR_VEC(ctx, {}, PS2_PCEQH(GPR_VEC(ctx, {}), GPR_VEC(ctx, {})));", rd, rs, rt);
+         case MMI1_PMINH:
+@@ -105,9 +107,9 @@ namespace ps2recomp
          case MMI1_PEXTUW:
              return fmt::format("SET_GPR_VEC(ctx, {}, PS2_PEXTUW(GPR_VEC(ctx, {}), GPR_VEC(ctx, {})));", rd, rs, rt);
          case MMI1_PADDUH:
@@ -706,9 +757,19 @@ index aa2c32f..ccfcf8b 100644
          case MMI1_PEXTUH:
              return fmt::format("SET_GPR_VEC(ctx, {}, PS2_PEXTUH(GPR_VEC(ctx, {}), GPR_VEC(ctx, {})));", rd, rs, rt);
          case MMI1_PADDUB:
-@@ -141,9 +141,9 @@ namespace ps2recomp
+@@ -133,23 +135,23 @@ namespace ps2recomp
+         switch (subfunc)
+         {
+         case MMI2_PMADDW:
+-            return translatePMADDW(inst);
++            return fmt::format("ps2_mmi::pmulw(ctx, {}, {}, {}, 1, false);", rd, rs, rt);
+         case MMI2_PSLLVW:
+             return fmt::format("SET_GPR_VEC(ctx, {}, PS2_PSLLVW(GPR_VEC(ctx, {}), GPR_VEC(ctx, {})));", rd, rs, rt);
+         case MMI2_PSRLVW:
+             return fmt::format("SET_GPR_VEC(ctx, {}, PS2_PSRLVW(GPR_VEC(ctx, {}), GPR_VEC(ctx, {})));", rd, rs, rt);
          case MMI2_PMSUBW:
-             return translatePMSUBW(inst);
+-            return translatePMSUBW(inst);
++            return fmt::format("ps2_mmi::pmulw(ctx, {}, {}, {}, 2, false);", rd, rs, rt);
          case MMI2_PMFHI:
 -            return fmt::format("SET_GPR_U64(ctx, {}, ctx->hi);", rd);
 +            return fmt::format("SET_GPR_VEC(ctx, {}, _mm_set_epi64x((long long)ctx->hi1, (long long)ctx->hi));", rd); // 128-bit HI
@@ -718,7 +779,58 @@ index aa2c32f..ccfcf8b 100644
          case MMI2_PINTH:
              return fmt::format("SET_GPR_VEC(ctx, {}, PS2_PINTH(GPR_VEC(ctx, {}), GPR_VEC(ctx, {})));", rd, rs, rt);
          case MMI2_PMULTW:
-@@ -454,9 +454,8 @@ namespace ps2recomp
+-            return translatePMULTW(inst);
++            return fmt::format("ps2_mmi::pmulw(ctx, {}, {}, {}, 0, false);", rd, rs, rt);
+         case MMI2_PDIVW:
+-            return translatePDIVW(inst);
++            return fmt::format("ps2_mmi::pdivw(ctx, {}, {}, false);", rs, rt);
+         case MMI2_PCPYLD:
+             return translatePCPYLD(inst);
+         case MMI2_PAND:
+@@ -157,13 +159,13 @@ namespace ps2recomp
+         case MMI2_PXOR:
+             return fmt::format("SET_GPR_VEC(ctx, {}, PS2_PXOR(GPR_VEC(ctx, {}), GPR_VEC(ctx, {})));", rd, rs, rt);
+         case MMI2_PMADDH:
+-            return translatePMADDH(inst);
++            return fmt::format("ps2_mmi::pmaddh(ctx, {}, {}, {}, 1);", rd, rs, rt);
+         case MMI2_PHMADH:
+-            return translatePHMADH(inst);
++            return fmt::format("ps2_mmi::pmaddh(ctx, {}, {}, {}, 3);", rd, rs, rt);
+         case MMI2_PMSUBH:
+-            return translatePMSUBH(inst);
++            return fmt::format("ps2_mmi::pmaddh(ctx, {}, {}, {}, 2);", rd, rs, rt);
+         case MMI2_PHMSBH:
+-            return translatePHMSBH(inst);
++            return fmt::format("ps2_mmi::pmaddh(ctx, {}, {}, {}, 4);", rd, rs, rt);
+         case MMI2_PEXEH:
+             return translatePEXEH(inst);
+         case MMI2_PREVH:
+@@ -191,19 +193,19 @@ namespace ps2recomp
+         switch (subfunc)
+         {
+         case MMI3_PMADDUW:
+-            return translatePMADDUW(inst);
++            return fmt::format("ps2_mmi::pmulw(ctx, {}, {}, {}, 1, true);", rd, rs, rt);
+         case MMI3_PSRAVW:
+             return fmt::format("SET_GPR_VEC(ctx, {}, PS2_PSRAVW(GPR_VEC(ctx, {}), GPR_VEC(ctx, {})));", rd, rs, rt);
+         case MMI3_PMTHI:
+-            return translatePMTHI(inst);
++            return fmt::format("{{ uint64_t v[2]; std::memcpy(v, &ctx->r[{}], 16); ctx->hi = v[0]; ctx->hi1 = v[1]; }}", rs);
+         case MMI3_PMTLO:
+-            return translatePMTLO(inst);
++            return fmt::format("{{ uint64_t v[2]; std::memcpy(v, &ctx->r[{}], 16); ctx->lo = v[0]; ctx->lo1 = v[1]; }}", rs);
+         case MMI3_PINTEH:
+             return fmt::format("SET_GPR_VEC(ctx, {}, PS2_PINTEH(GPR_VEC(ctx, {}), GPR_VEC(ctx, {})));", rd, rs, rt);
+         case MMI3_PMULTUW:
+-            return translatePMULTUW(inst);
++            return fmt::format("ps2_mmi::pmulw(ctx, {}, {}, {}, 0, true);", rd, rs, rt);
+         case MMI3_PDIVUW:
+-            return translatePDIVUW(inst);
++            return fmt::format("ps2_mmi::pdivw(ctx, {}, {}, true);", rs, rt);
+         case MMI3_PCPYUD:
+             return translatePCPYUD(inst);
+         case MMI3_POR:
+@@ -454,16 +456,15 @@ namespace ps2recomp
  
      std::string CodeGenerator::translatePEXEH(const Instruction &inst)
      {
@@ -730,7 +842,16 @@ index aa2c32f..ccfcf8b 100644
      }
  
  
-@@ -471,15 +470,18 @@ namespace ps2recomp
+     std::string CodeGenerator::translatePREVH(const Instruction &inst)
+     {
+-        // Reverses the order of the 8 halfwords
+-        return fmt::format("{{ __m128i mask = _mm_setr_epi8(14,15, 12,13, 10,11, 8,9, 6,7, 4,5, 2,3, 0,1); "
++        // Reverses the four halfwords within each doubleword.
++        return fmt::format("{{ __m128i mask = _mm_setr_epi8(6,7, 4,5, 2,3, 0,1, 14,15, 12,13, 10,11, 8,9); "
+                            "SET_GPR_VEC(ctx, {}, PS2_SHUFFLE_EPI8(GPR_VEC(ctx, {}), mask)); }}",
+                            inst.rd, inst.rt);
+     }
+@@ -471,15 +472,18 @@ namespace ps2recomp
  
      std::string CodeGenerator::translatePMULTH(const Instruction &inst)
      {
@@ -758,7 +879,7 @@ index aa2c32f..ccfcf8b 100644
                             inst.rs, inst.rt, inst.rd);
      }
  
-@@ -520,9 +522,8 @@ namespace ps2recomp
+@@ -520,9 +524,8 @@ namespace ps2recomp
  
      std::string CodeGenerator::translatePROT3W(const Instruction &inst)
      {
@@ -770,7 +891,7 @@ index aa2c32f..ccfcf8b 100644
      }
  
  
-@@ -560,9 +561,8 @@ namespace ps2recomp
+@@ -560,9 +563,8 @@ namespace ps2recomp
  
      std::string CodeGenerator::translatePEXCH(const Instruction &inst)
      {
@@ -782,7 +903,7 @@ index aa2c32f..ccfcf8b 100644
      }
  
  
-@@ -577,9 +577,8 @@ namespace ps2recomp
+@@ -577,9 +579,8 @@ namespace ps2recomp
  
      std::string CodeGenerator::translatePEXCW(const Instruction &inst)
      {
@@ -793,6 +914,123 @@ index aa2c32f..ccfcf8b 100644
 +        return fmt::format("SET_GPR_VEC(ctx, {}, PS2_PEXCW(GPR_VEC(ctx, {})));", inst.rd, inst.rt);
      }
  
+ 
+diff --git a/ps2xRecomp/src/lib/mmi_translator.cpp b/ps2xRecomp/src/lib/mmi_translator.cpp
+index d8b3cbc..c46929c 100644
+--- a/ps2xRecomp/src/lib/mmi_translator.cpp
++++ b/ps2xRecomp/src/lib/mmi_translator.cpp
+@@ -108,11 +108,11 @@ namespace ps2recomp
+                 "}}",
+                 rs, rd);
+         case MMI_PSLLH:
+-            return fmt::format("SET_GPR_VEC(ctx, {}, _mm_slli_epi16(GPR_VEC(ctx, {}), {}));", rd, rt, sa);
++            return fmt::format("SET_GPR_VEC(ctx, {}, _mm_slli_epi16(GPR_VEC(ctx, {}), {}));", rd, rt, sa & 15); // only 4 bits of sa are used
+         case MMI_PSRLH:
+-            return fmt::format("SET_GPR_VEC(ctx, {}, _mm_srli_epi16(GPR_VEC(ctx, {}), {}));", rd, rt, sa);
++            return fmt::format("SET_GPR_VEC(ctx, {}, _mm_srli_epi16(GPR_VEC(ctx, {}), {}));", rd, rt, sa & 15);
+         case MMI_PSRAH:
+-            return fmt::format("SET_GPR_VEC(ctx, {}, _mm_srai_epi16(GPR_VEC(ctx, {}), {}));", rd, rt, sa);
++            return fmt::format("SET_GPR_VEC(ctx, {}, _mm_srai_epi16(GPR_VEC(ctx, {}), {}));", rd, rt, sa & 15);
+         case MMI_PSLLW:
+             return fmt::format("SET_GPR_VEC(ctx, {}, _mm_slli_epi32(GPR_VEC(ctx, {}), {}));", rd, rt, sa);
+         case MMI_PSRLW:
+diff --git a/ps2xRecomp/src/lib/special_translator.cpp b/ps2xRecomp/src/lib/special_translator.cpp
+index b01a937..3673489 100644
+--- a/ps2xRecomp/src/lib/special_translator.cpp
++++ b/ps2xRecomp/src/lib/special_translator.cpp
+@@ -121,9 +121,10 @@ namespace ps2recomp
+         case SPECIAL_SLTU:
+             return fmt::format("SET_GPR_U64(ctx, {}, ((uint64_t)GPR_U64(ctx, {}) < (uint64_t)GPR_U64(ctx, {})) ? 1 : 0);", inst.rd, inst.rs, inst.rt);
+         case SPECIAL_MOVZ:
+-            return fmt::format("if (GPR_U64(ctx, {}) == 0) SET_GPR_VEC(ctx, {}, GPR_VEC(ctx, {}));", inst.rt, inst.rd, inst.rs);
++            // MOVZ/MOVN move the low doubleword only; the upper 64 bits of rd are kept.
++            return fmt::format("if (GPR_U64(ctx, {}) == 0) SET_GPR_U64(ctx, {}, GPR_U64(ctx, {}));", inst.rt, inst.rd, inst.rs);
+         case SPECIAL_MOVN:
+-            return fmt::format("if (GPR_U64(ctx, {}) != 0) SET_GPR_VEC(ctx, {}, GPR_VEC(ctx, {}));", inst.rt, inst.rd, inst.rs);
++            return fmt::format("if (GPR_U64(ctx, {}) != 0) SET_GPR_U64(ctx, {}, GPR_U64(ctx, {}));", inst.rt, inst.rd, inst.rs);
+         case SPECIAL_MFSA:
+             return fmt::format("SET_GPR_U32(ctx, {}, ctx->sa);", inst.rd);
+         case SPECIAL_MTSA:
+diff --git a/ps2xRecomp/src/lib/vu_translation_helpers.cpp b/ps2xRecomp/src/lib/vu_translation_helpers.cpp
+index 509fd07..dd8d1b8 100644
+--- a/ps2xRecomp/src/lib/vu_translation_helpers.cpp
++++ b/ps2xRecomp/src/lib/vu_translation_helpers.cpp
+@@ -75,25 +75,34 @@ namespace ps2recomp
+         uint8_t fs_reg = inst.rd;
+         uint8_t ft_reg = inst.rt;
+ 
+-        return fmt::format("{{ float fs = _mm_cvtss_f32(_mm_shuffle_ps(ctx->vu0_vf[{}], ctx->vu0_vf[{}], _MM_SHUFFLE(0,0,0,{}))); float ft = _mm_cvtss_f32(_mm_shuffle_ps(ctx->vu0_vf[{}], ctx->vu0_vf[{}], _MM_SHUFFLE(0,0,0,{}))); ctx->vu0_q = (ft != 0.0f) ? (fs / ft) : 0.0f; }}", fs_reg, fs_reg, fsf, ft_reg, ft_reg, ftf);
++        // DIV Q, fs.fsf, ft.ftf. Division by zero gives +-FLT_MAX with the XOR of the signs (no inf on the VU).
++        return fmt::format("{{ float fs = _mm_cvtss_f32(_mm_shuffle_ps(ctx->vu0_vf[{}], ctx->vu0_vf[{}], _MM_SHUFFLE(0,0,0,{}))); float ft = _mm_cvtss_f32(_mm_shuffle_ps(ctx->vu0_vf[{}], ctx->vu0_vf[{}], _MM_SHUFFLE(0,0,0,{}))); "
++                           "ctx->vu0_q = (ft != 0.0f) ? (fs / ft) : (std::signbit(fs) != std::signbit(ft) ? -3.402823466e38f : 3.402823466e38f); }}", fs_reg, fs_reg, fsf, ft_reg, ft_reg, ftf);
+     }
+ 
+     std::string CodeGenerator::translateVU_VSQRT(const Instruction &inst)
+     {
+         uint8_t ftf = inst.vectorInfo.ftf;
+         uint8_t ft_reg = inst.rt;
+-        return fmt::format("{{ float ft = _mm_cvtss_f32(_mm_shuffle_ps(ctx->vu0_vf[{}], ctx->vu0_vf[{}], _MM_SHUFFLE(0,0,0,{}))); ctx->vu0_q = sqrtf(std::max(0.0f, ft)); }}", ft_reg, ft_reg, ftf);
++        // SQRT Q, ft.ftf takes the square root of |ft|.
++        return fmt::format("{{ float ft = _mm_cvtss_f32(_mm_shuffle_ps(ctx->vu0_vf[{}], ctx->vu0_vf[{}], _MM_SHUFFLE(0,0,0,{}))); ctx->vu0_q = sqrtf(fabsf(ft)); }}", ft_reg, ft_reg, ftf);
+     }
+ 
+     std::string CodeGenerator::translateVU_VRSQRT(const Instruction &inst)
+     {
++        // RSQRT Q, fs.fsf, ft.ftf: Q = fs / sqrt(|ft|); ft = 0 gives +-FLT_MAX with the sign of fs.
++        uint8_t fsf = inst.vectorInfo.fsf;
+         uint8_t ftf = inst.vectorInfo.ftf;
+-        uint8_t ft_reg = inst.rt;
+-        return fmt::format("{{ float ft = _mm_cvtss_f32(_mm_shuffle_ps(ctx->vu0_vf[{}], ctx->vu0_vf[{}], _MM_SHUFFLE(0,0,0,{}))); ctx->vu0_q = (ft > 0.0f) ? (1.0f / sqrtf(ft)) : 0.0f; }}", ft_reg, ft_reg, ftf);
++        return fmt::format("{{ float fs = _mm_cvtss_f32(_mm_shuffle_ps(ctx->vu0_vf[{}], ctx->vu0_vf[{}], _MM_SHUFFLE(0,0,0,{}))); "
++                           "float ft = _mm_cvtss_f32(_mm_shuffle_ps(ctx->vu0_vf[{}], ctx->vu0_vf[{}], _MM_SHUFFLE(0,0,0,{}))); "
++                           "ctx->vu0_q = (ft != 0.0f) ? (fs / sqrtf(fabsf(ft))) : (std::signbit(fs) ? -3.402823466e38f : 3.402823466e38f); }}",
++                           inst.rd, inst.rd, fsf, inst.rt, inst.rt, ftf);
+     }
+ 
+     std::string CodeGenerator::translateVU_VMTIR(const Instruction &inst)
+     {
++        if ((inst.rt & 15) == 0)
++            return "// write to vi0 ignored";
+         uint8_t fsf = inst.vectorInfo.fsf;
+         return fmt::format("{{ uint32_t bits; float src = _mm_cvtss_f32(_mm_shuffle_ps(ctx->vu0_vf[{}], ctx->vu0_vf[{}], _MM_SHUFFLE(0,0,0,{}))); std::memcpy(&bits, &src, sizeof(bits)); ctx->vi[{}] = (uint16_t)(bits & 0xFFFF); }}", inst.rd, inst.rd, fsf, inst.rt);
+     }
+@@ -123,27 +132,37 @@ namespace ps2recomp
+ 
+     std::string CodeGenerator::translateVU_VIADD(const Instruction &inst)
+     {
++        if ((inst.sa & 15) == 0)
++            return "// write to vi0 ignored";
+         return fmt::format("ctx->vi[{}] = ctx->vi[{}] + ctx->vi[{}];", inst.sa, inst.rd, inst.rt); // vid, vis, vit
+     }
+ 
+     std::string CodeGenerator::translateVU_VISUB(const Instruction &inst)
+     {
++        if ((inst.sa & 15) == 0)
++            return "// write to vi0 ignored";
+         return fmt::format("ctx->vi[{}] = ctx->vi[{}] - ctx->vi[{}];", inst.sa, inst.rd, inst.rt); // vid, vis, vit
+     }
+ 
+     std::string CodeGenerator::translateVU_VIADDI(const Instruction &inst)
+     {
++        if ((inst.rt & 15) == 0)
++            return "// write to vi0 ignored";
+         int32_t imm5 = (inst.sa & 0x10) ? static_cast<int32_t>(inst.sa | ~0x1F) : static_cast<int32_t>(inst.sa);
+         return fmt::format("ctx->vi[{}] = ctx->vi[{}] + {};", inst.rt, inst.rd, imm5); // vit, vis, imm5
+     }
+ 
+     std::string CodeGenerator::translateVU_VIAND(const Instruction &inst)
+     {
++        if ((inst.sa & 15) == 0)
++            return "// write to vi0 ignored";
+         return fmt::format("ctx->vi[{}] = ctx->vi[{}] & ctx->vi[{}];", inst.sa, inst.rd, inst.rt); // vid, vis, vit
+     }
+ 
+     std::string CodeGenerator::translateVU_VIOR(const Instruction &inst)
+     {
++        if ((inst.sa & 15) == 0)
++            return "// write to vi0 ignored";
+         return fmt::format("ctx->vi[{}] = ctx->vi[{}] | ctx->vi[{}];", inst.sa, inst.rd, inst.rt); // vid, vis, vit
+     }
  
 diff --git a/ps2xRuntime/CMakeLists.txt b/ps2xRuntime/CMakeLists.txt
 index 1d95b1f..5eaf64e 100644
@@ -907,10 +1145,10 @@ index 06d1dc1..eec9d2d 100644
      std::atomic<uint32_t> m_missingFunctionPolicy{static_cast<uint32_t>(MissingFunctionPolicy::ContinueToTarget)};
      std::atomic<uint32_t> m_missingFunctionReports{0};
 diff --git a/ps2xRuntime/include/ps2_runtime_macros.h b/ps2xRuntime/include/ps2_runtime_macros.h
-index 65be538..d367b0c 100644
+index 65be538..011ae83 100644
 --- a/ps2xRuntime/include/ps2_runtime_macros.h
 +++ b/ps2xRuntime/include/ps2_runtime_macros.h
-@@ -766,8 +766,10 @@ inline __m128i ps2_ppacb(__m128i rs, __m128i rt)
+@@ -766,16 +766,175 @@ inline __m128i ps2_ppacb(__m128i rs, __m128i rt)
  #define PS2_PPACB(a, b) ps2_ppacb((__m128i)(a), (__m128i)(b))
  
  // Packed Interleave (PINT)
@@ -923,7 +1161,193 @@ index 65be538..d367b0c 100644
  
  // Packed Multiply-Add (PMADD)
  #define PS2_PMADDW(a, b) _mm_add_epi32(_mm_mullo_epi32(_mm_shuffle_epi32((__m128i)(a), _MM_SHUFFLE(1, 0, 3, 2)), _mm_shuffle_epi32((__m128i)(b), _MM_SHUFFLE(1, 0, 3, 2))), _mm_mullo_epi32(_mm_shuffle_epi32((__m128i)(a), _MM_SHUFFLE(3, 2, 1, 0)), _mm_shuffle_epi32((__m128i)(b), _MM_SHUFFLE(3, 2, 1, 0))))
-@@ -1023,9 +1025,17 @@ inline __m128i ps2_qfsrv(__m128i rs, __m128i rt, uint32_t sa)
+ 
+ // Packed Variable Shifts
+-#define PS2_PSLLVW(a, b) _mm_custom_sllv_epi32((__m128i)(a), (__m128i)(b))
+-#define PS2_PSRLVW(a, b) _mm_custom_srlv_epi32((__m128i)(a), (__m128i)(b))
+-#define PS2_PSRAVW(a, b) _mm_custom_srav_epi32((__m128i)(a), (__m128i)(b))
++// PSLLVW/PSRLVW/PSRAVW rd, rt, rs: shift words 0 and 2 of rt by the low five bits of the matching words of
++// rs; each 32-bit result is sign-extended into its doubleword. The translator passes (rs, rt).
++inline __m128i ps2_pshiftvw(__m128i rs, __m128i rt, int kind)
++{
++    alignas(16) uint32_t s[4], t[4];
++    alignas(16) int64_t out[2];
++    std::memcpy(s, &rs, 16);
++    std::memcpy(t, &rt, 16);
++    for (int k = 0; k < 2; ++k)
++    {
++        const uint32_t n = s[2 * k] & 31u;
++        const uint32_t v = t[2 * k];
++        const uint32_t r = kind == 0 ? (v << n) : kind == 1 ? (v >> n) : static_cast<uint32_t>(static_cast<int32_t>(v) >> n);
++        out[k] = static_cast<int32_t>(r);
++    }
++    __m128i result;
++    std::memcpy(&result, out, 16);
++    return result;
++}
++#define PS2_PSLLVW(rs, rt) ps2_pshiftvw((__m128i)(rs), (__m128i)(rt), 0)
++#define PS2_PSRLVW(rs, rt) ps2_pshiftvw((__m128i)(rs), (__m128i)(rt), 1)
++#define PS2_PSRAVW(rs, rt) ps2_pshiftvw((__m128i)(rs), (__m128i)(rt), 2)
++
++// 128-bit HI/LO MMI operations (EE Core Instruction Set Manual). HI = hi | hi1 << 64, LO = lo | lo1 << 64.
++// Templates so this header does not need R5900Context's definition.
++namespace ps2_mmi
++{
++    template <typename C>
++    inline void words(const C *ctx, int r, uint32_t w[4]) { std::memcpy(w, &ctx->r[r], 16); }
++    template <typename C>
++    inline void setReg(C *ctx, int r, const void *src)
++    {
++        if (r)
++            std::memcpy(&ctx->r[r], src, 16);
++    }
++    template <typename C>
++    inline void getHiLo(const C *ctx, uint32_t lo[4], uint32_t hi[4])
++    {
++        const uint64_t l[2] = {ctx->lo, ctx->lo1}, h[2] = {ctx->hi, ctx->hi1};
++        std::memcpy(lo, l, 16);
++        std::memcpy(hi, h, 16);
++    }
++    template <typename C>
++    inline void setHiLo(C *ctx, const uint32_t lo[4], const uint32_t hi[4])
++    {
++        uint64_t l[2], h[2];
++        std::memcpy(l, lo, 16);
++        std::memcpy(h, hi, 16);
++        ctx->lo = l[0];
++        ctx->lo1 = l[1];
++        ctx->hi = h[0];
++        ctx->hi1 = h[1];
++    }
++    inline uint64_t sx32(uint32_t v) { return static_cast<uint64_t>(static_cast<int64_t>(static_cast<int32_t>(v))); }
++
++    // PMULTW/PMADDW/PMSUBW (signed) and PMULTUW/PMADDUW (unsigned) on words 0 and 2.
++    // mode: 0 = multiply, 1 = add to HI:LO, 2 = subtract from HI:LO.
++    template <typename C>
++    inline void pmulw(C *ctx, int rd, int rs, int rt, int mode, bool isUnsigned)
++    {
++        uint32_t a[4], b[4], lo[4], hi[4];
++        words(ctx, rs, a);
++        words(ctx, rt, b);
++        getHiLo(ctx, lo, hi);
++        uint64_t res[2];
++        for (int k = 0; k < 2; ++k)
++        {
++            const int w = 2 * k;
++            const uint64_t acc = (static_cast<uint64_t>(hi[w]) << 32) | lo[w];
++            const uint64_t prod = isUnsigned ? static_cast<uint64_t>(a[w]) * b[w]
++                                             : static_cast<uint64_t>(static_cast<int64_t>(static_cast<int32_t>(a[w])) *
++                                                                     static_cast<int32_t>(b[w]));
++            res[k] = mode == 1 ? acc + prod : mode == 2 ? acc - prod : prod;
++        }
++        uint64_t l[2] = {sx32(static_cast<uint32_t>(res[0])), sx32(static_cast<uint32_t>(res[1]))};
++        uint64_t h[2] = {sx32(static_cast<uint32_t>(res[0] >> 32)), sx32(static_cast<uint32_t>(res[1] >> 32))};
++        ctx->lo = l[0];
++        ctx->lo1 = l[1];
++        ctx->hi = h[0];
++        ctx->hi1 = h[1];
++        setReg(ctx, rd, res);
++    }
++
++    // PDIVW/PDIVUW: words 0 and 2; quotients to LO, remainders to HI (sign-extended doublewords).
++    template <typename C>
++    inline void pdivw(C *ctx, int rs, int rt, bool isUnsigned)
++    {
++        uint32_t a[4], b[4];
++        words(ctx, rs, a);
++        words(ctx, rt, b);
++        uint64_t q[2], r[2];
++        for (int k = 0; k < 2; ++k)
++        {
++            const int w = 2 * k;
++            if (isUnsigned)
++            {
++                const uint32_t x = a[w], y = b[w];
++                q[k] = sx32(y ? x / y : 0xFFFFFFFFu);
++                r[k] = sx32(y ? x % y : x);
++            }
++            else
++            {
++                const int32_t x = static_cast<int32_t>(a[w]), y = static_cast<int32_t>(b[w]);
++                if (y == 0)
++                {
++                    q[k] = sx32(static_cast<uint32_t>(x >= 0 ? -1 : 1));
++                    r[k] = sx32(static_cast<uint32_t>(x));
++                }
++                else if (x == INT32_MIN && y == -1)
++                {
++                    q[k] = sx32(0x80000000u);
++                    r[k] = 0;
++                }
++                else
++                {
++                    q[k] = sx32(static_cast<uint32_t>(x / y));
++                    r[k] = sx32(static_cast<uint32_t>(x % y));
++                }
++            }
++        }
++        ctx->lo = q[0];
++        ctx->lo1 = q[1];
++        ctx->hi = r[0];
++        ctx->hi1 = r[1];
++    }
++
++    // PMADDH/PMSUBH (mode 1/2) and PHMADH/PHMSBH (mode 3/4) on signed halfwords.
++    template <typename C>
++    inline void pmaddh(C *ctx, int rd, int rs, int rt, int mode)
++    {
++        uint32_t a[4], b[4], lo[4], hi[4];
++        words(ctx, rs, a);
++        words(ctx, rt, b);
++        getHiLo(ctx, lo, hi);
++        int32_t p[8];
++        for (int k = 0; k < 8; ++k)
++        {
++            const int16_t x = static_cast<int16_t>(a[k / 2] >> (16 * (k & 1)));
++            const int16_t y = static_cast<int16_t>(b[k / 2] >> (16 * (k & 1)));
++            p[k] = static_cast<int32_t>(x) * y;
++        }
++        if (mode == 1 || mode == 2)
++        {
++            uint32_t *dst[8] = {&lo[0], &lo[1], &hi[0], &hi[1], &lo[2], &lo[3], &hi[2], &hi[3]};
++            for (int k = 0; k < 8; ++k)
++                *dst[k] = mode == 1 ? *dst[k] + static_cast<uint32_t>(p[k]) : *dst[k] - static_cast<uint32_t>(p[k]);
++        }
++        else
++        {
++            const bool add = mode == 3;
++            lo[0] = static_cast<uint32_t>(add ? p[1] + p[0] : p[1] - p[0]);
++            hi[0] = static_cast<uint32_t>(add ? p[3] + p[2] : p[3] - p[2]);
++            lo[2] = static_cast<uint32_t>(add ? p[5] + p[4] : p[5] - p[4]);
++            hi[2] = static_cast<uint32_t>(add ? p[7] + p[6] : p[7] - p[6]);
++        }
++        setHiLo(ctx, lo, hi);
++        const uint32_t out[4] = {lo[0], hi[0], lo[2], hi[2]};
++        setReg(ctx, rd, out);
++    }
++}
+ 
+ inline __m128i _mm_custom_sllv_epi32(__m128i a, __m128i count)
+ {
+@@ -921,7 +1080,16 @@ inline void ps2_pmthl_lw(Ctx *ctx, __m128i value)
+ #define FPU_FLOOR_W_S(a) ((int32_t)floorf((float)(a)))
+ #define FPU_CVT_S_W(a) ((float)(int32_t)(a))
+ #define FPU_CVT_S_L(a) ((float)(int64_t)(a))
+-#define FPU_CVT_W_S(a) ((int32_t)nearbyintf((float)(a)))
++// CVT.W.S truncates (the EE FPU only rounds toward zero) and saturates out-of-range values.
++inline int32_t ps2_cvt_w_s(float a)
++{
++    if (a >= 2147483648.0f)
++        return INT32_MAX;
++    if (a <= -2147483648.0f)
++        return INT32_MIN;
++    return static_cast<int32_t>(a);
++}
++#define FPU_CVT_W_S(a) ps2_cvt_w_s((float)(a))
+ #define FPU_CVT_L_S(a) ((int64_t)(float)(a))
+ #define FPU_C_F_S(a, b) (0)
+ #define FPU_C_UN_S(a, b) (isnan((float)(a)) || isnan((float)(b)))
+@@ -1023,9 +1191,17 @@ inline __m128i ps2_qfsrv(__m128i rs, __m128i rt, uint32_t sa)
  }
  #define PS2_QFSRV(rs, rt, sa) ps2_qfsrv((__m128i)(rs), (__m128i)(rt), (uint32_t)(sa))
  #define PS2_PCPYLD(rs, rt) _mm_unpacklo_epi64(rt, rs)
@@ -2164,7 +2588,7 @@ index 238edd3..692e3c7 100644
  {
      m_inputSource = std::move(source);
 diff --git a/ps2xRuntime/src/lib/ps2_memory.cpp b/ps2xRuntime/src/lib/ps2_memory.cpp
-index 95f0c19..9d26d4b 100644
+index 95f0c19..d9903fc 100644
 --- a/ps2xRuntime/src/lib/ps2_memory.cpp
 +++ b/ps2xRuntime/src/lib/ps2_memory.cpp
 @@ -3,6 +3,9 @@
@@ -2308,7 +2732,7 @@ index 95f0c19..9d26d4b 100644
                          PendingTransfer pt;
                          pt.fromScratchpad = false;
                          pt.srcAddr = 0;
-@@ -1629,8 +1725,144 @@ bool PS2Memory::tryProcessScratchpadDma(uint32_t channelBase, uint32_t chcr)
+@@ -1629,8 +1725,150 @@ bool PS2Memory::tryProcessScratchpadDma(uint32_t channelBase, uint32_t chcr)
          return false;
  
      const uint32_t mode = (chcr >> 2u) & 0x3u;
@@ -2393,7 +2817,13 @@ index 95f0c19..9d26d4b 100644
 +            lastTagUpper = static_cast<uint32_t>((tag >> 16u) & 0xFFFFu);
 +            madr = static_cast<uint32_t>(tag >> 32u);
 +            static uint32_t s_blockDumped = 0;
-+            if (s_sprLog && tagQwc != 0u && s_blockDumped < 24u)
++            // PS2X_SPR_BLOCK_DUMP=<seconds>: start dumping blocks only after that many seconds.
++            static const char *s_blockDumpAfterEnv = std::getenv("PS2X_SPR_BLOCK_DUMP");
++            static const double s_blockDumpAfter = s_blockDumpAfterEnv ? std::atof(s_blockDumpAfterEnv) : 0.0;
++            static const auto s_blockDumpOrigin = std::chrono::steady_clock::now();
++            const bool blockDumpArmed =
++                std::chrono::duration<double>(std::chrono::steady_clock::now() - s_blockDumpOrigin).count() >= s_blockDumpAfter;
++            if ((s_sprLog || s_blockDumpAfterEnv) && blockDumpArmed && tagQwc != 0u && s_blockDumped < 24u)
 +            {
 +                // Whole destination blocks as spr_block_NN_<addr>.bin, for offline checks of the matrices.
 +                char name[64];
@@ -2453,7 +2883,7 @@ index 95f0c19..9d26d4b 100644
      if (mode != 0u)
          return false;
  
-@@ -2301,6 +2533,63 @@ void PS2Memory::submitGifPacket(GifPathId pathId, const uint8_t *data, uint32_t
+@@ -2301,6 +2539,63 @@ void PS2Memory::submitGifPacket(GifPathId pathId, const uint8_t *data, uint32_t
      if (!data || sizeBytes < 16)
          return;
  
@@ -3911,6 +4341,54 @@ index 94be789..5105bc0 100644
              {
                  const uint32_t component = (instr >> 21) & 3u;
                  queueP(vuEexp(normalizeOperand(m_state.vf[vfS][component])), 44u);
+diff --git a/ps2xTest/src/code_generator_tests.cpp b/ps2xTest/src/code_generator_tests.cpp
+index b2daaee..8d18e78 100644
+--- a/ps2xTest/src/code_generator_tests.cpp
++++ b/ps2xTest/src/code_generator_tests.cpp
+@@ -1263,6 +1263,8 @@ void register_code_generator_tests()
+                 {"PEXCH", MMI_MMI3, MMI3_PEXCH},
+                 {"PCPYH", MMI_MMI3, MMI3_PCPYH},
+                 {"PEXCW", MMI_MMI3, MMI3_PEXCW},
++                {"PABSW", MMI_MMI1, MMI1_PABSW},
++                {"PABSH", MMI_MMI1, MMI1_PABSH},
+             };
+ 
+             for (const UnaryMmiCase &item : cases)
+@@ -1284,6 +1286,34 @@ void register_code_generator_tests()
+             }
+         });
+ 
++        tc.Run("Quadword loads and stores force 16-byte alignment", [](TestCase &t) {
++            // LQ/SQ/LQC2/SQC2 ignore the low four address bits on the EE. Games depend on it
++            // (e.g. lq/lq/mtsab/qfsrv for unaligned 16-byte reads).
++            CodeGenerator gen({}, {});
++            for (uint32_t opcode : {OPCODE_LQ, OPCODE_SQ, OPCODE_LDC2, OPCODE_SDC2})
++            {
++                const std::string out = gen.translateInstruction(makeIType(0x1000, opcode, 4, 5, 0x0008));
++                t.IsTrue(out.find("& ~0xFu") != std::string::npos,
++                         "quadword access should mask the address to 16 bytes: " + out);
++            }
++        });
++
++        tc.Run("MOVZ/MOVN move only the low doubleword", [](TestCase &t) {
++            CodeGenerator gen({}, {});
++            for (uint32_t function : {SPECIAL_MOVZ, SPECIAL_MOVN})
++            {
++                Instruction inst{};
++                inst.opcode = OPCODE_SPECIAL;
++                inst.function = function;
++                inst.rs = 4;
++                inst.rt = 5;
++                inst.rd = 6;
++                const std::string out = gen.translateInstruction(inst);
++                t.IsTrue(out.find("SET_GPR_U64(ctx, 6, GPR_U64(ctx, 4))") != std::string::npos,
++                         "conditional moves keep the upper 64 bits of rd: " + out);
++            }
++        });
++
+         tc.Run("VU0 macro mappings cover all S1/S2 enums", [](TestCase &t) {
+             const std::vector<std::string> candidates = {
+                 "ps2xRecomp/include/ps2recomp/instructions.h",
 diff --git a/ps2xTest/src/ps2_gs_tests.cpp b/ps2xTest/src/ps2_gs_tests.cpp
 index 6c1bdf0..6b65fd3 100644
 --- a/ps2xTest/src/ps2_gs_tests.cpp

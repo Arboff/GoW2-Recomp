@@ -122,6 +122,19 @@ are in `config/gow2_sces54206.toml.in`.
     program got w = 0 and the models collapsed to a point. Implemented; the
     palettes now arrive (bind-pose frames are clean rigid 0.1-scale
     matrices), which exposed the next problem (see Rendering).
+20. **Systematic instruction check (`tools/insncheck`).** Rather than tracing
+    functions one at a time, every EE instruction form the game can use (271:
+    ALU, HI/LO, SA, MMI, FPU, VU0 macro, loads/stores) is run through
+    ps2recomp's real code generator on random encodings and random register
+    and memory states, and compared with an independent reference model
+    written from the EE manuals. The first run flagged 35 forms. The most
+    important: **LQ/SQ/LQC2/SQC2 did not force 16-byte alignment** (the EE
+    ignores the low four address bits; ~44,000 such instructions in GoW2).
+    Also MOVZ/MOVN (copied 128 bits), PABSW/PABSH, PREVH, the halfword shifts,
+    PSxxVW, the whole 128-bit HI/LO MMI family, CVT.W.S, VU0
+    DIV/SQRT/RSQRT, and VI writes to vi0. All are fixed; the checker now
+    reports 0 disagreements over 52,000 trials. See
+    `tools/insncheck/README.md`.
 
 How the menu works (useful for later UI work): pad state →
 `0x157868` accumulates pressed/released edges → `0x157570` matches the
