@@ -5,18 +5,17 @@
 | Area | State |
 |------|-------|
 | BYOI installer (ISO9660, dual layer, SHA-256 check, boot-file extraction) | done |
-| Recompile of SCES-54206 | done: 6,516 functions, 0 errors |
+| Recompile of SCES-54206 | done |
 | IOP: all 8 modules load from the disc (989snd, SMPD, dbcman, ...) | done |
 | Disc streaming from the ISO (both DVD9 layers) | working |
-| VU1/GS rendering, GS interrupts | working: language select and main menu render |
-| SDL3 controllers (DualSense / DualShock 4 / 3, Xbox), rumble, lightbar | working in menus |
-| Rebindable keyboard | working in menus |
+| Menus, New Game intro, first level | **reaches gameplay and combat**: HUD, tutorial, enemies (2026-11-28) |
+| Rendering | camera, skinned models (Kratos), level geometry, shadows and HUD look right; GS mipmapping not implemented |
+| SDL3 controllers (DualSense / DualShock 4 / 3, Xbox), rumble, lightbar | working |
+| Rebindable keyboard | working |
 | Presentation: 4:3 / stretch / integer, FSR 1 EASU + RCAS, fullscreen | working |
-| Language select → main menu → difficulty select | working |
-| Intro FMV after New Game | stream decodes; the game requests only one picture and doesn't move on to the level yet |
-| Menu rendering | right as far as checked: 3D title scene, logo, text, camera/perspective (MMI fix), no seams on full-screen effects (fill rule), no hatching |
-| Loading screen after New Game (Kratos's face) | skinned models now get their bone matrices (fromSPR destination chain), but the animated pose has bogus non-uniform scale, so the face renders as huge broken polygons. Next: the EE animation decode (see Rendering) |
-| Menu frame rate | ~5.3 VSyncs/s (from 1.4); VU1 interpretation dominates, GS has spare capacity |
+| Performance monitor (F3) | working |
+| Frame rate | about 2 FPS in combat on a 24-thread CPU; VU1 interpretation is ~77% of the game thread, the software GS the next limit (see Profiling) |
+| Audio | generated, but at emulation speed |
 
 ## Bring-up log (2026-11-27)
 
@@ -135,6 +134,50 @@ are in `config/gow2_sces54206.toml.in`.
     DIV/SQRT/RSQRT, and VI writes to vi0. All are fixed; the checker now
     reports 0 disagreements over 52,000 trials. See
     `tools/insncheck/README.md`.
+21. **Main thread died at the end of the New Game loading screen.** After
+    ~270 s (about 730 VSyncs of game time) the game called a function pointer
+    to `0x10C998`. The analyzer had folded that function into the one before
+    it (`sub_0010B750` hides 17 such functions), so there was no recompiled
+    entry; the runtime logged `[guest-branch:missing-target]` and the main
+    thread went dormant: black screen. A scan for stack-frame prologues
+    directly after `jr $ra` found 47 folded function starts; the 38 not
+    already listed are now `entry_points` (`ptr_target_*`) in the config.
+    `GOW2_TRACE=1` (thread states every 2 s) plus that log line is the way to
+    spot the next one.
+22. **Broken camera, skinned models and level geometry (the root cause).**
+    The config sent the game's `sin`, `sqrt`, `pow`, `floor` and `fabs` to
+    runtime stubs. Those stubs are the **float** versions (`$f12` → `$f0`),
+    but at these addresses are newlib's **double** functions: the argument
+    arrives in `$a0` and the result returns in `$v0`. So `sin(x)` returned
+    `x`. At boot the game builds a quarter-wave sine table with
+    `(float)sin((double)(i * pi/2 / 4096))`, which became a straight ramp. It
+    DMAs that table into the scratchpad for its Euler-angle code, so the
+    camera, animation and skinning matrices came out skewed, with scales of
+    1.4–3.1 on some axes. The frustum culler assumes a rigid camera, so it
+    then marked batches behind the camera as "fully on screen", and the VU1
+    drew them unclipped as giant triangles and stripes. The five functions
+    are now recompiled from the game (their soft-double helpers always were).
+
+    How it was found: GS replay → VU1 replay (the clipper worked) → logging
+    the EE's per-batch cull decisions → the camera matrix was not
+    orthonormal → `GOW2_WATCH` back through the camera node, the bone array
+    and the Euler-angle routine in `sub_0010B750` → the table at `0x3D8C40`
+    held raw angles. **Check every stub's ABI against the game's own code**,
+    not only its name.
+
+23. **Gameplay froze in the first level (4,096-tag DMA cap).** ps2recomp's
+    source-chain walker stopped after 4,096 DMAtags. A busy GoW2 frame is
+    longer, so the end of the frame was silently dropped: some of its
+    geometry, plus the GS FINISH at the end. The main thread then spun
+    forever in the frame wait (`0x186C8C`, waiting for `0x2D7A94` to leave 1).
+    The DMAC has no tag limit. The cap is now only a safety net (2^20 tags or
+    256 MB) that logs when hit, with a unit test. Found by logging every
+    write to the frame flag and each DMA send: on the failing send, CHCR.TAG
+    showed the walk had stopped on a REF tag, not the END tag.
+24. **GS interrupts only at vblank.** SIGNAL and FINISH raised the INTC
+    line, but it was only polled at vblank, so every FINISH wait lasted until
+    the next vblank and two events could merge into one. The interrupt is now
+    delivered about 200 µs after the event, with the vblank poll as a backup.
 
 How the menu works (useful for later UI work): pad state →
 `0x157868` accumulates pressed/released edges → `0x157570` matches the
@@ -184,6 +227,13 @@ Rendering/VU debugging (all write next to the executable):
 - `PS2X_WATCH=<addr>,<bytes>[,<s>]` records slow-path guest stores
   (scratchpad, I/O, VU memory) into a range, with the last guest PC and $ra,
   and prints the last 256 when a fromSPR destination chain starts.
+- `GOW2_WATCH=<addr>,<bytes>[,<s>[,<match>]]` (port, Windows) logs every
+  write to a guest RAM range, including fast-path stores from recompiled
+  code, with the guest functions on the call stack. It write-protects the
+  page, so it catches what `PS2X_WATCH` cannot.
+- `tools/gsreplay` records a GPU command stream (`PS2X_GS_RECORD`) and
+  replays it offline with rendering switches. `tools/vu1replay` re-runs a
+  captured VU1 batch offline.
 - `tools/debug/vudis.py` disassembles VU micro code (upper and lower).
 
 
@@ -214,6 +264,18 @@ keep `GoW2Recomp.pdb` beside the exe). At the main menu:
   recompiling VU1 microprograms to native code (cached by hash), the way the
   EE code already is. Interpreter tuning alone won't get there.
 
+### Gameplay (2026-11-28, first combat, RTX 5070 Ti, 24 threads)
+
+About 2 FPS. The game thread (EE + VIF1 + VU1, ~90% of one core):
+- ~77% VU1 interpretation (`commitReadyPipelines`, flag and write queues,
+  per-instruction exact-result flag computation);
+- ~16% waiting for the GS command queue (the software GS can't keep up);
+- only ~5% EE game code.
+
+So a VU1 recompiler comes first, then the GS: a GPU renderer is the real
+answer there (the CPU rasterizer keeps its worker threads mostly idle while
+one GS thread does the setup).
+
 ## Audio (later priority)
 
 Sound is produced: the IOP's SPU2 mix (`PS2X_AUDIO_CAPTURE=out.wav`) has real
@@ -227,34 +289,8 @@ consistent).
 
 ## Rendering (open items)
 
-Fixes 9–11 and 14–16 above made the menus render properly. Still open:
-- **Skinned animation pose (Kratos's face on the loading screen).** With
-  fix 19 the palettes arrive, and the VU1 math checks out by hand against a
-  captured run. But once animation is applied, 97 of 105 palette matrices
-  are orthogonal with non-uniform scale (row lengths 0.22/0.20/0.19 and
-  0.50/0.45/0.42 instead of 0.1), and the VU1 skinning program
-  (dispatcher at 0x0/0x18/0x30, two-bone blend, bone slots = header.w low
-  and high 10 bits relative to ITOP) places vertices far off-screen. The
-  bind-pose frames are clean, so the fault is in the EE animation decode
-  (keyframe decompression or scale channels; likely another recompiler
-  instruction bug, MMI halfword or COP2). Traced so far
-  (`PS2X_WATCH=<spr addr>,<bytes>,<s>` dumps the last stores into the
-  scratchpad when the fromSPR chain fires):
-  - `0x1670F8` is the per-model skinning update. It kicks the fromSPR
-    destination chain (SADR 0x70000000, CHCR 0x104).
-  - `0x144828` (called from `0x1676c0`) writes the final palette rows into
-    the scratchpad: three matrix products per bone over a `plzcw` bone-mask
-    loop.
-  - Its inputs come from `0x133DB0` (stores at `0x134070`-`0x134088`), which
-    builds scale/offset matrices with `pcpyld`/`ppacw`/`vmr32` (all verified)
-    and multiplies them by matrices from `func_18C748`.
-  - `0x13BFE0` is the node hierarchy (world = local x parent).
-  - The scratchpad is also scratch space for other code (vertex-normal
-    accumulation at `0x103968`), so watch at the moment of the DMA.
-
-  The instructions read by hand in these functions all translate correctly.
-  Next step: a systematic check of every COP2/MMI/FPU translation the game
-  uses against a reference model, instead of tracing function by function.
+Fixes 9–11 and 14–16 made the menus render properly, and fix 22 fixed the
+camera, skinned models (Kratos's face) and level geometry. Still open:
 - The VIF leaves the w lane untouched for V3 unpacks and z/w for V2. PCSX2
   (hardware-tested) writes w = the next element for V3 and x,y,x,y for V2.
   Not yet changed; nothing seen depends on it so far.
@@ -263,25 +299,21 @@ Fixes 9–11 and 14–16 above made the menus render properly. Still open:
 - The first intro FMV frame has a smeared band (FFmpeg reports
   "ac-tex damaged" on the first IPU drain); later frames decode cleanly.
 
-The ps2recomp test suite passes completely (525/525). The two GS tests that
+The ps2recomp test suite passes completely (528/528). The two GS tests that
 used to differ by a pixel between parallel and serial rasterization pass since
 the fill-rule fix: shared-edge pixels were drawn twice, in band order.
 
-## Milestone 1: boot to gameplay
+## Milestone 1: boot to gameplay (reached 2026-11-28)
 
-1. Reach gameplay: after difficulty select the game calls `sceMpegGetPicture`
-   only ~3 times, then goes back to its render loop without showing the movie
-   or loading the level. Check what it expects from the first picture (return
-   value, image layout, `sceMpegIsEnd`, movie audio clock via SMPD).
-2. GS mipmapping is not implemented (MIPTBP is stored but only level 0 is
-   sampled). The menus don't use mipmaps; gameplay will.
-3. Audio: no sound output yet. Next step is to check ps2xIOP's SPU2
-   (`ps2xIOP/src/emulator/core/iop_spu2.cpp`) and how its output reaches
-   `ps2_audio_stream.cpp` on the host.
-3. Performance: VU1 microprogram recompiler (see Profiling).
-4. Ghidra function export, to replace the heuristic boundaries and resolve
-   the 2,304 control-flow warnings (mostly `jr` jump tables).
-5. Audio output (989snd runs on the IOP; check SPU2 output reaches the host).
+Remaining from this milestone:
+
+1. Performance: VU1 microprogram recompiler, then the GS (see Profiling).
+2. PAL video timing: the runtime sends vblank at 60 Hz even for PAL; this
+   game expects 50 Hz.
+3. GS mipmapping is not implemented (MIPTBP is stored but only level 0 is
+   sampled).
+4. Audio: sound is generated, but the IOP is clocked from emulated EE cycles.
+5. Ghidra function export, to replace the heuristic boundaries.
 6. Per-game fixes go into `port/src/gow2_overrides.cpp`, keyed on ELF CRC
    `a772900a`.
 7. Ultrawide (later, deliberately last among visual work): only the gameplay

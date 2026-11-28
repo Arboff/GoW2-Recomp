@@ -6,10 +6,14 @@
 // See docs/RESEARCH.md for the addresses behind future features (widescreen,
 // cutscene skip).
 #include "game_overrides.h"
+#include "overlay.h"
 #include "ps2_runtime.h"
+#include "ps2_runtime_macros.h"
 
 #include <array>
 #include <atomic>
+#include <bit>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -136,9 +140,105 @@ namespace
         }
     }
 
+    // --- GOW2_MATHTEST=1 ------------------------------------------------------
+    // Calls the game's recompiled newlib double math (and the soft-double
+    // helpers it uses) with random inputs and compares with the host. Doubles
+    // are passed in $a0/$a1 and returned in $v0. Stubbing sin() with the float
+    // version of it once broke every rotation in the game.
+    uint64_t callGuest(PS2Runtime &runtime, uint32_t address, uint64_t a0, uint64_t a1)
+    {
+        R5900Context context{};
+        R5900Context *ctx = &context;
+        SET_GPR_U64(ctx, 4, a0);
+        SET_GPR_U64(ctx, 5, a1);
+        SET_GPR_U64(ctx, 28, 0x003037F0u); // $gp
+        SET_GPR_U64(ctx, 29, 0x01F00000u); // $sp: free RAM while the game has not started
+        SET_GPR_U64(ctx, 31, 0x00100000u); // $ra: any address outside the callee
+        ctx->pc = address;
+        runtime.lookupFunction(address)(runtime.memory().getRDRAM(), ctx, &runtime);
+        return GPR_U64(ctx, 2);
+    }
+
+    void runMathTest(PS2Runtime &runtime)
+    {
+        if (!std::getenv("GOW2_MATHTEST"))
+            return;
+        struct Case
+        {
+            const char *name;
+            uint32_t address;
+            double (*reference)(double, double);
+            double lo, hi, lo2, hi2;
+        };
+        static const Case cases[] = {
+            {"dpadd", 0x002C02F8u, [](double a, double b) { return a + b; }, -1000, 1000, -1000, 1000},
+            {"dpsub", 0x002C0350u, [](double a, double b) { return a - b; }, -1000, 1000, -1000, 1000},
+            {"dpmul", 0x002C03B8u, [](double a, double b) { return a * b; }, -1000, 1000, -1000, 1000},
+            {"dpdiv", 0x002C0660u, [](double a, double b) { return a / b; }, -1000, 1000, 0.001, 1000},
+            {"sin", 0x002C2D78u, [](double a, double) { return std::sin(a); }, -50, 50, 0, 0},
+            {"sqrt", 0x002C32A0u, [](double a, double) { return std::sqrt(a); }, 0, 100000, 0, 0},
+            {"pow", 0x002C2E70u, [](double a, double b) { return std::pow(a, b); }, 0.001, 100, -4, 4},
+            {"floor", 0x002C5D58u, [](double a, double) { return std::floor(a); }, -100000, 100000, 0, 0},
+            {"fabs", 0x002C5D00u, [](double a, double) { return std::fabs(a); }, -1000, 1000, 0, 0},
+        };
+        uint64_t state = 0x9E3779B97F4A7C15ull;
+        auto random = [&state](double lo, double hi) {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            return lo + (hi - lo) * static_cast<double>(state >> 11) * (1.0 / 9007199254740992.0);
+        };
+        for (const Case &c : cases)
+        {
+            int failures = 0;
+            const int trials = 20000;
+            for (int i = 0; i < trials; ++i)
+            {
+                // Every eighth trial uses a small integer, to cover the exact special cases.
+                double a = random(c.lo, c.hi), b = random(c.lo2, c.hi2);
+                if (i % 8 == 0)
+                {
+                    a = std::floor(a / 100.0);
+                    a = std::fmin(std::fmax(a, c.lo), c.hi);
+                    b = c.lo2 == c.hi2 ? b : std::floor(b);
+                }
+                const double expected = c.reference(a, b);
+                const double actual = std::bit_cast<double>(
+                    callGuest(runtime, c.address, std::bit_cast<uint64_t>(a), std::bit_cast<uint64_t>(b)));
+                // The soft-double code rounds like IEEE; allow a few ulps for the libm algorithms.
+                const bool ok = (std::isnan(expected) && std::isnan(actual)) || expected == actual ||
+                                std::fabs(actual - expected) <= 1e-9 * std::fmax(std::fabs(expected), 1.0);
+                if (!ok && ++failures <= 3)
+                    std::fprintf(stderr, "[mathtest] %s(%.17g, %.17g) = %.17g, expected %.17g\n", c.name, a, b, actual,
+                                 expected);
+            }
+            std::fprintf(stderr, "[mathtest] %-6s %d/%d wrong\n", c.name, failures, trials);
+        }
+    }
+
+    // 0x186A40 presents a finished frame (called once per game frame by the frame loop at 0x186C00):
+    // the performance monitor counts the game's real frame rate there.
+    constexpr uint32_t kFlipFunction = 0x00186A40u;
+    PS2Runtime::RecompiledFunction g_flipOriginal = nullptr;
+
+    void countedFlip(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        gow2::overlay::frameFlipped();
+        g_flipOriginal(rdram, ctx, runtime);
+    }
+
+    void installFrameCounter(PS2Runtime &runtime)
+    {
+        g_flipOriginal = runtime.lookupFunction(kFlipFunction);
+        if (g_flipOriginal)
+            runtime.registerFunction(kFlipFunction, &countedFlip);
+    }
+
     void applyGow2Pal(PS2Runtime &runtime)
     {
         std::cout << "[gow2] SCES-54206 overrides active" << std::endl;
+        runMathTest(runtime);
+        installFrameCounter(runtime);
         installTraces(runtime);
     }
 }

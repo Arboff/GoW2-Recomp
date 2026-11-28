@@ -6,66 +6,56 @@ is statically translated to C++ and compiled for x86-64, then run on the
 ps2recomp runtime with a PC-focused host layer (SDL3 controllers, keyboard,
 FSR 1 upscaling).
 
-> ## ⚠️ Work in progress: not playable yet
+> ## ⚠️ Work in progress: reaches gameplay, but far too slow to play
 >
-> This is an early bring-up. The recompiled game boots from your own ISO and
-> you can get through language select, the main menu and difficulty select,
-> but it runs at a few frames per second and does not reach gameplay yet. There is no sound output.
-> Expect crashes and rough edges. Detailed log: [docs/ROADMAP.md](docs/ROADMAP.md).
+> The recompiled game boots from your own ISO, plays the New Game intro and
+> reaches the first level's combat with correct graphics, at only a few frames
+> per second. Audio is not usable yet. Expect rough edges.
+> Detailed log: [docs/ROADMAP.md](docs/ROADMAP.md).
 
 ## What works so far
 
 - **BYOI installer** (`gow2-setup`): reads the dual-layer DVD9 ISO, verifies
   the boot executable by SHA-256, and extracts only the ~3 MB of boot files.
   Game archives are streamed from your ISO at runtime.
-- **Static recompilation** of the PAL release (SCES-54206): 6,516 functions,
-  0 errors, built into a native x86-64 executable.
-- **Boot**: all 8 IOP modules (sound driver, streaming loader, pad, memory
-  card) load from the disc and run on ps2recomp's IOP emulator. Data
-  streams from both DVD layers.
-- **Menus**: language select → main menu → difficulty select, with the 3D
-  title scene, logo and text rendering. Camera and geometry are now correct
-  (the "crooked flag" / skewed perspective was a recompiler bug in the EE's
-  MMI permute instructions), and the diagonal seams across full-screen
-  effects are gone.
+- **Static recompilation** of the PAL release (SCES-54206) into a native
+  x86-64 executable.
+- **Gameplay**: menus, the New Game intro cinematic and the first level:
+  Kratos, enemies, combat, the HUD and tutorial render correctly.
 - **Input**: DualSense / DualShock 4 / DualShock 3 / Xbox controllers
   through SDL3 (rumble, lightbar), plus a rebindable keyboard.
 - **Presentation**: 4:3 / stretch / integer scaling, FSR 1 (EASU + RCAS),
   borderless fullscreen.
-- **FMV**: the intro movie stream reaches the decoder and frames decode
-  (playback isn't working yet, see below).
-- **Debug tooling**: in-process sampling profiler, GS draw tracing, VU1
-  microprogram tracing and disassembly, RAM dumps, UI-script decoding
-  (see `docs/ROADMAP.md` and `tools/debug/`).
+- **Performance monitor** (F3): game FPS, frame times, CPU per thread, RAM and
+  GPU memory.
+- **Debug tooling**: sampling profiler, memory watchpoints, offline GPU and
+  VU1 replayers, an EE instruction-translation checker, and tracing for the
+  VU1, GS, DMA and interrupts (see `docs/ROADMAP.md` and `tools/`).
 
 Runtime fixes found along the way (ps2recomp bugs exposed by this game) are in
-`patches/ps2recomp/`, intended to go upstream: VU1 JR/JALR register timing,
-VU1 EFU opcode table, VIF V4-5 unpack, interrupt stacks overlapping the game
-heap, GS interrupts, IOP file I/O, DVD dual-layer reads, boot arguments,
-libpad2 pressure data, libmpeg Nodata callbacks, rasterizer depth precision
-for multi-pass texturing, MMI permutes (PEXEW, PROT3W, PEXCW, PEXEH, PEXCH,
-PINTH, PINTEH, PMULTH, 128-bit HI/LO), the GS top-left fill rule, XGKICK
-packets larger than 64 KB, libipu's default IPU tables, and scratchpad DMA
-destination-chain mode (how GoW2 delivers skinning matrices).
+`patches/ps2recomp/`, intended to go upstream: 35 EE instruction
+translations, VU1 JR/JALR register timing and EFU opcodes, VIF V4-5 unpack,
+long DMA chains cut off after 4,096 tags, GS interrupt delivery, interrupt
+stacks overlapping the game heap, IOP file I/O, DVD dual-layer reads, boot
+arguments, libpad2 pressure data, libmpeg and libipu behaviour, rasterizer
+depth precision and fill rule, XGKICK packets over 64 KB, and scratchpad DMA
+destination-chain mode.
+
+The biggest single fix was in the game config: five double-precision math
+functions had been replaced with float stubs, so `sin(x)` returned `x` and the
+camera and all animation came out skewed.
 
 ## What remains
 
-- **Reach gameplay**: after difficulty select the intro movie decodes but
-  the game doesn't continue to the first level yet.
-- **Rendering**: skinned (animated) models are still wrong. Their bone
-  matrices now reach the GPU path, but the animated pose the game computes
-  comes out with bogus scale, so Kratos's face on the loading screen after
-  New Game renders as huge broken polygons. GS mipmapping isn't implemented
-  yet (menus don't use it; gameplay will).
-- **Performance**: menus run at ~5 of 50 frames/s. VU1 (the PS2's vector
-  unit) is interpreted cycle by cycle and is the bottleneck; full speed needs
-  VU1 microprogram recompilation.
-- **Audio**: sound is generated but plays at the emulator's speed (far too
-  slow); an experimental real-time IOP clock exists (`realtime_audio` in the
-  INI).
-- **Later, PC enhancements**: GPU renderer for higher internal resolution
-  (4K), ultrawide for the gameplay camera only (menus and cutscenes stay
-  4:3), higher frame rates.
+- **Performance** (top priority): about 2 FPS in combat. VU1 (the PS2's
+  vector unit) is interpreted instruction by instruction and takes most of the
+  time; a VU1 recompiler is next. After that, the software renderer of the
+  PS2's GPU is the limit and needs a hardware (GPU) renderer.
+- **PAL timing**: the emulated screen refresh runs at 60 Hz instead of 50 Hz.
+- **Rendering**: GS mipmapping isn't implemented yet.
+- **Audio**: sound is generated but plays at the emulator's speed.
+- **Later, PC enhancements**: higher internal resolution (4K), ultrawide for
+  the gameplay camera only (menus and cutscenes stay 4:3), higher frame rates.
 - **USA release** (SCUS-97481): needs its hash and config.
 
 ## Bring your own ISO
@@ -129,7 +119,10 @@ Default keyboard layout (rebind in `gow2recomp.ini` under `[keyboard]`):
 | L3 / R3     | Left Ctrl / V | D-pad        | Arrow keys |
 | Start       | Enter         | Select       | Backspace  |
 
-F11 or Alt+Enter toggles fullscreen.
+F11 or Alt+Enter toggles fullscreen. **F3** toggles the performance monitor:
+the game's real frame rate and frame times, the emulated vblank rate, CPU load
+(overall and per thread), RAM, and GPU memory. `GOW2_OVERLAY=1` starts with it
+shown.
 
 ## Settings (`install/gow2recomp.ini`)
 

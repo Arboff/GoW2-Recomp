@@ -6,6 +6,8 @@
 #include "input.h"
 #include "platform.h"
 #include "profiler.h"
+#include "hwwatch.h"
+#include "overlay.h"
 #include "video.h"
 
 #include "gow2/paths.h"
@@ -272,7 +274,9 @@ int main(int argc, char **argv)
         fs::create_directories(paths.mcRoot, ec);
         PS2Runtime::setIoPaths(paths);
 
+        gow2::overlay::setVSyncCounter(&runtime.memory().gs().vsyncTick);
         gow2::profiler::startFromEnvironment();
+        gow2::hwwatch::startFromEnvironment(runtime.memory().getRDRAM());
         std::thread watchdog;
         if (std::getenv("GOW2_TRACE"))
             watchdog = std::thread(runWatchdog, &runtime);

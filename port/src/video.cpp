@@ -15,6 +15,9 @@
 // in docs/ROADMAP.md, and FSR then becomes the final scaling step.
 #include "video.h"
 #include "input.h"
+#include "overlay.h"
+
+#include "rlgl.h"
 
 #include <algorithm>
 #include <cmath>
@@ -249,6 +252,11 @@ void main() {
         }
     }
 
+    namespace
+    {
+        void drawFrame(const Texture2D &frame, float srcW, float srcH);
+    }
+
     bool present(const Texture2D &frame, float srcW, float srcH, void * /*user*/)
     {
         // Runs on the main thread every host frame, so input is polled here too.
@@ -265,16 +273,23 @@ void main() {
         // Alt+Enter / F11 toggle fullscreen.
         if (IsKeyPressed(KEY_F11) || ((IsKeyDown(KEY_LEFT_ALT) || IsKeyDown(KEY_RIGHT_ALT)) && IsKeyPressed(KEY_ENTER)))
             ToggleBorderlessWindowed();
+        // F3: performance monitor.
+        if (IsKeyPressed(KEY_F3))
+            overlay::toggle();
 
         // GOW2_SCREENSHOT=<folder>: dump the raw PS2 frame every 5 s (bring-up aid:
         // lets a headless test run show what the game is drawing).
+        // GOW2_SCREENSHOT_WINDOW=1 saves the whole window too (overlays included).
         static const char *s_shotDir = std::getenv("GOW2_SCREENSHOT");
+        static const bool s_shotWindow = std::getenv("GOW2_SCREENSHOT_WINDOW") != nullptr;
+        bool shot = false;
+        static int s_shotIndex = 0;
         if (s_shotDir)
         {
             static double s_nextShot = 2.0;
-            static int s_shotIndex = 0;
             if (GetTime() >= s_nextShot)
             {
+                shot = true;
                 s_nextShot = GetTime() + 5.0;
                 Image img = LoadImageFromTexture(frame);
                 ImageCrop(&img, Rectangle{0, 0, srcW, srcH});
@@ -284,6 +299,23 @@ void main() {
             }
         }
 
+        drawFrame(frame, srcW, srcH);
+        overlay::draw();
+        if (shot && s_shotWindow)
+        {
+            rlDrawRenderBatchActive();
+            Image window = LoadImageFromScreen();
+            const std::string file = std::string(s_shotDir) + "/window_" + std::to_string(s_shotIndex - 1) + ".png";
+            ExportImage(window, file.c_str());
+            UnloadImage(window);
+        }
+        return true;
+    }
+
+    namespace
+    {
+    void drawFrame(const Texture2D &frame, float srcW, float srcH)
+    {
         const Rectangle dst = destinationRect(srcW, srcH);
         const Rectangle src{0.0f, 0.0f, srcW, srcH};
 
@@ -294,7 +326,7 @@ void main() {
             SetTextureFilter(frame, g.settings.filter == UpscaleFilter::Nearest ? TEXTURE_FILTER_POINT
                                                                                  : TEXTURE_FILTER_BILINEAR);
             DrawTexturePro(frame, src, dst, Vector2{0, 0}, 0.0f, WHITE);
-            return true;
+            return;
         }
 
         // Pass 1: EASU, source region -> output-sized target. We are inside the
@@ -316,7 +348,7 @@ void main() {
         BeginShaderMode(g.rcas);
         DrawTexturePro(g.upscaled.texture, Rectangle{0, 0, dst.width, -dst.height}, dst, Vector2{0, 0}, 0.0f, WHITE);
         EndShaderMode();
-        return true;
+    }
     }
 
     void onShutdown(void * /*user*/)
