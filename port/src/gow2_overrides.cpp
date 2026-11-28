@@ -7,6 +7,7 @@
 // cutscene skip).
 #include "game_overrides.h"
 #include "overlay.h"
+#include "frame_gen.h"
 #include "hwwatch.h"
 #include "ps2_host_hooks.h"
 #include "ps2_runtime.h"
@@ -236,11 +237,31 @@ namespace
             runtime.registerFunction(kFlipFunction, &countedFlip);
     }
 
+    // 0x14DDC8 sends the next frame's drawing. By then 0x14E350 has copied the finished frame into the display
+    // buffer (the address in DISPFB never changes) and waited for it, so a new picture is up: frame generation
+    // paces itself on this.
+    constexpr uint32_t kNextFrameKickFunction = 0x0014DDC8u;
+    PS2Runtime::RecompiledFunction g_nextFrameKickOriginal = nullptr;
+
+    void signalledNextFrameKick(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        gow2::framegen::gameFramePresented();
+        g_nextFrameKickOriginal(rdram, ctx, runtime);
+    }
+
+    void installFrameSignal(PS2Runtime &runtime)
+    {
+        g_nextFrameKickOriginal = runtime.lookupFunction(kNextFrameKickFunction);
+        if (g_nextFrameKickOriginal)
+            runtime.registerFunction(kNextFrameKickFunction, &signalledNextFrameKick);
+    }
+
     void applyGow2Pal(PS2Runtime &runtime)
     {
         std::cout << "[gow2] SCES-54206 overrides active" << std::endl;
         runMathTest(runtime);
         installFrameCounter(runtime);
+        installFrameSignal(runtime);
         installTraces(runtime);
     }
 }

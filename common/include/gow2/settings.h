@@ -44,6 +44,8 @@ namespace gow2
     };
 
     const char *padInputName(PadInput input);
+    // "off", "2x", "3x" (also "2", "3") or "max" -> 1, 2, 3 or 8.
+    int parseFrameGeneration(const std::string &value);
 
     struct Settings
     {
@@ -57,8 +59,12 @@ namespace gow2
         int windowHeight = 1080;
         bool fullscreen = false;
         bool vsync = true;
-        int fpsCap = 60;                 // host presentation cap; 0 = uncapped
-        Renderer renderer = Renderer::Software; // GOW2_RENDERER=gpu|software overrides it
+        // Pictures per second on screen; 0 = uncapped (with frame generation: the monitor's refresh rate).
+        int fpsCap = 60;
+        // Most pictures per game frame: 1 = off, 2, 3, or 8 = "max" (as many as fps_cap takes).
+        int frameGeneration = 1;
+        // The GPU renderer; a build or GPU without it falls back to software. GOW2_RENDERER overrides it.
+        Renderer renderer = Renderer::Gpu;
         AspectMode aspect = AspectMode::Original;
         UpscaleFilter filter = UpscaleFilter::Fsr1;
         float fsrSharpness = 0.25f;      // RCAS: 0 = sharpest, 2 = softest

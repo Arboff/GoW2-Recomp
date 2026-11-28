@@ -6,12 +6,47 @@ is statically translated to C++ and compiled for x86-64, then run on the
 ps2recomp runtime with a PC-focused host layer (SDL3 controllers, keyboard,
 FSR 1 upscaling).
 
-> ## ⚠️ Work in progress: reaches gameplay, but far too slow to play
+> ## ⚠️ Work in progress: early release with [known issues](#known-issues)
 >
-> The recompiled game boots from your own ISO, plays the New Game intro and
-> reaches the first level's combat with correct graphics, at only a few frames
-> per second. Audio is not usable yet. Expect rough edges.
+> The recompiled game boots from your own ISO, starts a New Game and plays the
+> first level with correct graphics. With the GPU renderer, combat mostly runs
+> at 30 frames a second on a fast PC (60 in lighter scenes). Audio cuts out
+> and cutscenes don't play yet.
 > Detailed log: [docs/ROADMAP.md](docs/ROADMAP.md).
+
+## Download and play
+
+1. Get `GoW2Recomp-v<version>.zip` from
+   [Releases](https://github.com/Arboff/GoW2-Recomp/releases) and extract it
+   to a short folder, such as `C:\GoW2Recomp` (long paths can break the build).
+2. Install the free [Visual Studio 2022 Build
+   Tools](https://aka.ms/vs/17/release/vs_BuildTools.exe) with **Desktop
+   development with C++** (keep *C++ CMake tools for Windows* ticked), and
+   [Git](https://git-scm.com/download/win).
+3. Run **`GoW2Launcher.exe`**, choose your God of War II disc image (PAL,
+   SCES-54206), and press **Install**. The first time downloads about 1.2 GB of
+   libraries and builds the game on your PC (15-40 minutes, about 4 GB of disk
+   space).
+4. Press **Play**. Settings (resolution, frame rate, frame generation,
+   upscaling, controls) are on the launcher's Settings tab.
+
+No ready-made game program is offered: it would contain the game's own code, so
+your PC builds it from your disc. The launcher isn't code-signed, so Windows may
+warn the first time; its source is [`launcher/`](launcher/GoW2Launcher.cs).
+
+You also need a 64-bit Windows 10/11 PC and, for the GPU renderer, a graphics
+card with Vulkan support. Only the test machine below has been tried.
+
+## Known issues
+
+- **Audio cuts out** (and isn't reliable yet).
+- **Cutscenes don't play.**
+- **144 frames a second is too blurry:** with frame generation most pictures are
+  generated at that rate. 60 with frame generation, or frame generation off,
+  looks better.
+
+Also: combat runs at about 30 frames a second rather than 60, and only the first
+level has been tested.
 
 ## What works so far
 
@@ -20,22 +55,30 @@ FSR 1 upscaling).
   Game archives are streamed from your ISO at runtime.
 - **Static recompilation** of the PAL release (SCES-54206) into a native
   x86-64 executable.
-- **Gameplay**: menus, the New Game intro cinematic and the first level:
+- **Gameplay**: menus, starting a New Game and the first level:
   Kratos, enemies, combat, the HUD and tutorial render correctly.
 - **Input**: DualSense / DualShock 4 / DualShock 3 / Xbox controllers
   through SDL3 (rumble, lightbar), plus a rebindable keyboard.
 - **Presentation**: 4:3 / stretch / integer scaling, FSR 1 (EASU + RCAS),
   borderless fullscreen.
-- **GPU renderer** (optional): the PS2's graphics chip emulated in Vulkan
+- **Launcher**: checks the build tools, installs from your disc, edits the
+  settings and starts the game.
+- **GPU renderer** (default): the PS2's graphics chip emulated in Vulkan
   compute with [paraLLEl-GS](https://github.com/Arntzen-Software/parallel-gs).
-  It plays the intro and the first level's combat correctly. See
-  `tools/pgs_probe/README.md` to add it, then set `renderer = gpu`.
+  It plays the intro and the first level's combat correctly; the software
+  renderer is the fallback (about 4 FPS in combat).
 - **VU1 recompiler**: the PS2's vector-unit microprograms are translated to
   native x86-64 as the game uploads them (Windows x64). It matches the
   interpreter bit for bit on 120,000 random test programs.
 - **Graphics thread**: VIF1, VU1 and the graphics paths run on their own
   thread, so the game prepares the next frame while this one is drawn
   (`PS2X_MTVU=0` turns it off).
+- **Frame generation** (F4, or `frame_gen` in the settings): our own GPU
+  shaders estimate motion between the game's frames and make in-between
+  pictures, so a game running at 30 frames a second moves at 60, or up to the
+  monitor's refresh rate (`fps_cap = 144`, currently too blurry). It adds
+  roughly 40 ms of input delay, and fast motion can smear. It doesn't make
+  controls respond faster than the game's own frame rate.
 - **Performance monitor** (F3): game FPS, frame times, CPU per thread, RAM and
   GPU memory.
 - **Debug tooling**: sampling profiler, memory watchpoints, offline GPU and
@@ -69,7 +112,7 @@ camera and all animation came out skewed.
   thread and cut its costs.
 - **PAL timing**: the emulated screen refresh runs at 60 Hz instead of 50 Hz.
 - **Rendering**: GS mipmapping isn't implemented yet.
-- **Audio**: sound is generated but plays at the emulator's speed.
+- **Audio and cutscenes**: see the known issues above.
 - **Later, PC enhancements**: higher internal resolution (4K), ultrawide for
   the gameplay camera only (menus and cutscenes stay 4:3), higher frame rates.
 - **USA release** (SCUS-97481): needs its hash and config.
@@ -100,10 +143,10 @@ Supported dumps (checked by SHA-256 of the boot executable):
 | SCES-54206 | Europe (En, Fr, De, Es, It, Ru) | bring-up  |
 | SCUS-97481 | USA                            | not yet (hash and config wanted) |
 
-## Building
+## Building from source
 
-Requirements: Windows 10/11 x64, Visual Studio 2022 or Build Tools (C++
-workload), CMake 3.21+, Ninja, Git.
+Requirements: as above (Visual Studio 2022 or Build Tools with the C++ and
+CMake components, and Git).
 
 ```powershell
 git clone --recurse-submodules https://github.com/Arboff/GoW2-Recomp.git
@@ -111,23 +154,21 @@ cd GoW2-Recomp
 ./scripts/build.ps1 -Iso "D:\path\to\God of War II.iso"
 ```
 
-The script:
+The script (the launcher runs the same one):
 
-1. Applies our runtime patch to ps2recomp (`patches/ps2recomp`).
-2. Builds `gow2-setup` and `ps2_recomp`.
-3. Runs `gow2-setup`, which verifies your disc and extracts only the boot
+1. Checks the tools.
+2. Applies our changes to ps2recomp (`patches/ps2recomp`) and downloads
+   paraLLEl-GS (`-NoGpu` leaves the GPU renderer out).
+3. Builds `gow2-setup` and `ps2_recomp`.
+4. Runs `gow2-setup`, which verifies your disc and extracts only the boot
    files (about 3 MB: the ELF, IOP modules and TOC). The 8 GB of PAK
    archives are streamed from your ISO at runtime and never copied.
-4. Recompiles the executable into about 6,500 C++ files.
-5. Builds `install/GoW2Recomp.exe`.
+5. Recompiles the executable into about 6,500 C++ files (only again when the
+   recompiler changed, or with `-ForceRecompile`).
+6. Builds `install/GoW2Recomp.exe` with the settings the project is tested with.
 
-Later runs can skip steps: `./scripts/build.ps1 -SkipRecompile`.
-
-> Note: during bring-up the pieces were built step by step. `build.ps1` wraps
-> the same steps but hasn't been run end to end on a clean machine yet. A
-> full recompile and build takes 10–20 minutes.
-
-If you move the ISO, run `build/tools/gow2-setup.exe <new path> --out install`.
+If you move the ISO, choose it again in the launcher (or edit `iso` in
+`gow2recomp.ini`). `./scripts/make-release.ps1` makes the release package.
 
 ## Controls
 
@@ -147,17 +188,22 @@ Default keyboard layout (rebind in `gow2recomp.ini` under `[keyboard]`):
 | L3 / R3     | Left Ctrl / V | D-pad        | Arrow keys |
 | Start       | Enter         | Select       | Backspace  |
 
-F11 or Alt+Enter toggles fullscreen. **F3** toggles the performance monitor:
+F11 or Alt+Enter toggles fullscreen. **F4** switches frame generation (off,
+2x, 3x, max). **F3** toggles the performance monitor:
 the game's real frame rate and frame times, the emulated vblank rate, CPU load
 (overall and per thread), RAM, and GPU memory. `GOW2_OVERLAY=1` starts with it
 shown.
 
 ## Settings (`install/gow2recomp.ini`)
 
+The launcher edits these; you can also edit the file while the game is closed.
+
 | Key | Meaning |
 |-----|---------|
+| `renderer` | `gpu` (default) or `software` |
 | `window_width`, `window_height`, `fullscreen`, `vsync` | Window setup |
-| `fps_cap` | Host presentation cap (0 = uncapped) |
+| `fps_cap` | Pictures per second on screen (0 = uncapped, or the monitor's rate with frame generation) |
+| `frame_gen` | `off`, `2x`, `3x` (most pictures per game frame) or `max` (fill `fps_cap`) |
 | `aspect` | `original` (4:3), `stretch`, `integer` |
 | `filter` | `fsr1` (default), `bilinear`, `nearest` |
 | `fsr_sharpness` | RCAS strength, 0 = sharpest … 2 = softest |
@@ -166,17 +212,23 @@ shown.
 ## Layout
 
 ```
+launcher/    GoW2Launcher: setup, settings, play (C#, built with Windows' compiler)
 common/      ISO9660 reader, dump fingerprints, settings (shared)
 installer/   gow2-setup: BYOI verification + extraction
 port/        the game executable: input, presentation, entry point
 config/      ps2recomp config template per supported release
 patches/     ps2recomp changes: host hooks + runtime fixes (meant to go upstream)
 docs/        ROADMAP.md (status, bring-up log, debug switches), RESEARCH.md
-scripts/     build.ps1
+scripts/     build.ps1 (build from your disc), make-release.ps1 (release package)
 tools/debug/ RAM-dump and UI-script analysis helpers (Python)
 tools/pgs_probe/  GPU renderer: how to fetch paraLLEl-GS, and a GPU check
 external/    ps2recomp (git submodule)
 ```
+
+## License
+
+GPL-3.0 (see [LICENSE](LICENSE)), like [ps2recomp](https://github.com/ran-j/ps2recomp),
+which the project builds on. Other components: [THIRD_PARTY.md](THIRD_PARTY.md).
 
 ## Legal
 

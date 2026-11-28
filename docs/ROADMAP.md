@@ -226,7 +226,11 @@ checks), `GOW2_FRAMELOG` (frame times), `GOW2_PROFILE` (sampling
 profiler), `PS2X_GS_THREADS=1` (serial GS rasterization), `PS2X_GS_ASYNC=0`
 (draw on the EE thread), `PS2X_MTVU=0` (VIF1, VU1 and the GIF on the EE
 thread), `PS2X_MTVU_LOG=1` (every few seconds: graphics-thread load and where
-the EE thread waited for it).
+the EE thread waited for it), and for frame generation `GOW2_FRAMEGEN`
+(`off`/`2x`/`3x`/`max`), `GOW2_FPS_CAP`, `GOW2_FRAMEGEN_LOG` (per picture:
+time on screen, game time advanced, delay), `GOW2_PRESENTLOG` and
+`GOW2_FRAMEGEN_DUMP=<folder>` (saves sample frames; each save stalls
+~0.3 s).
 
 Rendering/VU debugging (all write next to the executable):
 - `PS2X_GS_TRACE=<s>,<n>` logs every GS primitive (full state and
@@ -468,6 +472,43 @@ patch must change 115.2 to 96.0 (`0x189FD8`) and 50.0 to 60.0 (`0x18A030`),
 then check cutscenes and audio sync. (At today's frame rates the game
 probably runs in slow motion: the vblank counter ticks once per game frame.
 Not verified.)
+
+## Frame generation (2026-11-28)
+
+`port/src/frame_gen.cpp`, our own GLSL passes on the presentation side. DLSS
+and FSR frame generation need per-pixel motion vectors and depth, which a PS2
+game doesn't produce, so motion is estimated from the finished frames:
+bilateral block matching on a luma pyramid (1/16 to 1/2 size), a 3x3 median
+after each level, and a blend that shows the nearer real frame where the two
+warped samples disagree. Edges that stay in place in both frames (the HUD,
+which is see-through over the moving scene) are never moved; without that the
+orb counter and health bar smeared.
+
+- **New-frame signal:** the display address never changes
+  (`DISPFB1 = 0x80000009088`). The small chain at `0x14E350` copies each
+  finished frame into it, and `0x14DDC8` (next frame's send) runs right after,
+  so the port hooks `0x14DDC8`.
+- **Pacing:** the first design guessed each game frame's duration from the one
+  before, so every late frame (about 1 in 6 in combat takes 50 ms) left a gap.
+  Now the screen follows the game a short, adaptive time behind and makes each
+  picture for that moment, with a small nudge so real frames land exactly on a
+  picture.
+- **Measured** (first-level combat, 36 s, dev build, 144 Hz monitor): at
+  `fps_cap = 60` with 3x, 60.0 pictures/s, gaps 16.2-17.3 ms, no repeated
+  motion, about 45 ms behind the game. At 144 with `max`, 144.0 pictures/s with
+  vsync (no refresh missed) and motion advancing one refresh per picture (95th
+  percentile error 0.2 ms).
+- On a 144 Hz monitor, 60 pictures/s can't be spread evenly (each stays 2 or 3
+  refreshes). Use `fps_cap = 144`, a 120 Hz monitor mode, or G-Sync/VRR.
+- Input delay: controls still respond at the game's own frame rate, plus the
+  playback delay.
+- One test run had ~45 ms stalls of the display thread about once a second;
+  later runs had none. Cause unknown.
+- **Playtest:** at 144 it is too blurry (about four of five pictures are
+  generated). Ideas: raise the real frame rate first; sharper warping where
+  the motion estimate is confident; fewer generated pictures per game frame
+  at high output rates.
+- Other known issues from playtesting: audio cuts out; cutscenes don't play.
 
 ## Audio (later priority)
 

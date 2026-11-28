@@ -1068,10 +1068,10 @@ index 9ce2cf4..b3302d6 100644
      X(sceCdPosToInt)                          \
 diff --git a/ps2xRuntime/include/ps2_host_hooks.h b/ps2xRuntime/include/ps2_host_hooks.h
 new file mode 100644
-index 0000000..b7560dc
+index 0000000..e5e59a7
 --- /dev/null
 +++ b/ps2xRuntime/include/ps2_host_hooks.h
-@@ -0,0 +1,70 @@
+@@ -0,0 +1,74 @@
 +// Host integration hooks.
 +//
 +// Lets a game port replace host-side behaviour (input devices, rumble, window
@@ -1115,6 +1115,10 @@ index 0000000..b7560dc
 +        // Draws the PS2 frame (srcWidth x srcHeight region of `frame`) into the
 +        // current raylib frame. Return false to use the built-in letterbox blit.
 +        bool (*present)(const Texture2D &frame, float srcWidth, float srcHeight, void *user) = nullptr;
++        // Called on the main thread each host frame before the PS2 frame is uploaded; it may wait, to pace
++        // presentation (frame generation). Return 1 to latch and upload the PS2 display again, 0 to keep the
++        // last upload, -1 to upload once per emulated vblank (what happens without this hook).
++        int (*pacePresent)(void *user) = nullptr;
 +        // Called on the main thread before the window closes.
 +        void (*onShutdown)(void *user) = nullptr;
 +        void *user = nullptr;
@@ -4629,7 +4633,7 @@ index 8590f14..657db23 100644
      data[0] = 0x01;
      data[1] = kPadAnalogMarker;
 diff --git a/ps2xRuntime/src/lib/ps2_runtime.cpp b/ps2xRuntime/src/lib/ps2_runtime.cpp
-index e60e0ba..43b257d 100644
+index e60e0ba..d0ffa3f 100644
 --- a/ps2xRuntime/src/lib/ps2_runtime.cpp
 +++ b/ps2xRuntime/src/lib/ps2_runtime.cpp
 @@ -1,4 +1,5 @@
@@ -4638,7 +4642,28 @@ index e60e0ba..43b257d 100644
  #include "ps2_log.h"
  #include "ps2_stubs.h"
  #include "ps2_syscalls.h"
-@@ -582,8 +583,8 @@ PS2Runtime::PS2Runtime()
+@@ -390,6 +391,10 @@ static void UploadFrame(Texture2D &tex, PS2Runtime *rt, uint32_t &outWidth, uint
+     static std::vector<uint8_t> s_scratch;
+     static std::vector<uint8_t> s_uploadBuffer(DEFAULT_FB_SIZE, 0u);
+ 
++    int latchRequest = -1; // from VideoHooks::pacePresent; -1 = upload on each new vblank
++    if (const auto &hooks = ps2x::host::videoHooks(); hooks.pacePresent)
++        latchRequest = hooks.pacePresent(hooks.user);
++
+     const uint64_t currentTick = rt->eeScheduler().currentVSyncTick();
+     // PS2X_PERF_LOG=1 prints guest vblanks/s against host frames/s every 5 s, so a
+     // scripted run's log shows where the game drops below full speed. The same line counts
+@@ -439,7 +444,8 @@ static void UploadFrame(Texture2D &tex, PS2Runtime *rt, uint32_t &outWidth, uint
+             }
+         }
+     }
+-    const bool needsLatch = !s_hasLatchedInitialFrame || currentTick != s_lastPresentationTick;
++    const bool needsLatch = !s_hasLatchedInitialFrame ||
++                            (latchRequest < 0 ? currentTick != s_lastPresentationTick : latchRequest > 0);
+     if (needsLatch)
+     {
+         rt->gs().latchHostPresentationFrame();
+@@ -582,8 +588,8 @@ PS2Runtime::PS2Runtime()
      m_guestHeapLimit = std::min(kGuestHeapHardLimit, PS2_RAM_SIZE);
      m_guestHeapSuggestedBase = kGuestHeapDefaultBase;
      m_guestHeapConfigured = false;
@@ -4649,7 +4674,7 @@ index e60e0ba..43b257d 100644
  }
  
  void PS2Runtime::setDebugUiCallbacks(DebugUiCallback initCallback,
-@@ -608,6 +609,7 @@ PS2Runtime::~PS2Runtime()
+@@ -608,6 +614,7 @@ PS2Runtime::~PS2Runtime()
      try
      {
          requestStop();
@@ -4657,7 +4682,7 @@ index e60e0ba..43b257d 100644
          m_iopSubsystem.reset();
          m_iopHost.reset();
  #if defined(PLATFORM_VITA)
-@@ -734,6 +736,28 @@ bool PS2Runtime::isIopMemoryRange(uint32_t address, size_t size) const
+@@ -734,6 +741,28 @@ bool PS2Runtime::isIopMemoryRange(uint32_t address, size_t size) const
      return m_iopSubsystem && m_iopSubsystem->isMemoryRange(address, size);
  }
  
@@ -4686,7 +4711,7 @@ index e60e0ba..43b257d 100644
  bool PS2Runtime::syncCoreSubsystems()
  {
      uint8_t *const rdram = m_memory.getRDRAM();
-@@ -749,45 +773,44 @@ bool PS2Runtime::syncCoreSubsystems()
+@@ -749,45 +778,44 @@ bool PS2Runtime::syncCoreSubsystems()
      }
  
      m_gs.init(gsVram, static_cast<uint32_t>(PS2_GS_VRAM_SIZE), &m_memory.gs());
@@ -4765,7 +4790,7 @@ index e60e0ba..43b257d 100644
      resetIop();
      m_vu0.reset();
      m_vu1.reset();
-@@ -815,12 +838,22 @@ bool PS2Runtime::initialize(const char *title)
+@@ -815,12 +843,22 @@ bool PS2Runtime::initialize(const char *title)
  #if defined(PLATFORM_VITA)
          InitWindow(HOST_WINDOW_WIDTH, HOST_WINDOW_HEIGHT, title); // raylib vita does not support audio
  #else
@@ -4791,7 +4816,7 @@ index e60e0ba..43b257d 100644
          if (m_debugUiInitCallback)
          {
              m_debugUiInitCallback(*this, m_debugUiUserData);
-@@ -1055,9 +1088,8 @@ bool PS2Runtime::loadELF(const std::string &elfPath)
+@@ -1055,9 +1093,8 @@ bool PS2Runtime::loadELF(const std::string &elfPath)
      }
      {
          std::lock_guard<std::mutex> lock(m_asyncCallbackStackMutex);
@@ -4803,7 +4828,7 @@ index e60e0ba..43b257d 100644
      }
  
      LoadedModule module;
-@@ -1485,6 +1517,7 @@ bool PS2Runtime::dispatchGuestBranch(uint8_t *rdram,
+@@ -1485,6 +1522,7 @@ bool PS2Runtime::dispatchGuestBranch(uint8_t *rdram,
  
      RecompiledFunction targetFn = lookupFunction(targetPc);
      const uint32_t entryPc = ctx->pc;
@@ -4811,7 +4836,7 @@ index e60e0ba..43b257d 100644
      targetFn(rdram, ctx, this);
  
      if (isStopRequested() || ctx->pc == 0u)
-@@ -1492,6 +1525,14 @@ bool PS2Runtime::dispatchGuestBranch(uint8_t *rdram,
+@@ -1492,6 +1530,14 @@ bool PS2Runtime::dispatchGuestBranch(uint8_t *rdram,
          return false;
      }
  
@@ -4826,7 +4851,7 @@ index e60e0ba..43b257d 100644
      if (ctx->pc == entryPc)
      {
          ctx->pc = fallthroughPc;
-@@ -1909,7 +1950,14 @@ uint32_t PS2Runtime::guestMalloc(uint32_t size, uint32_t alignment)
+@@ -1909,7 +1955,14 @@ uint32_t PS2Runtime::guestMalloc(uint32_t size, uint32_t alignment)
  {
      std::lock_guard<std::mutex> lock(m_guestHeapMutex);
      ensureGuestHeapInitializedLocked();
@@ -4842,7 +4867,7 @@ index e60e0ba..43b257d 100644
  }
  
  uint32_t PS2Runtime::guestCalloc(uint32_t count, uint32_t size, uint32_t alignment)
-@@ -2184,6 +2232,79 @@ __m128i PS2Runtime::Load128(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr)
+@@ -2184,6 +2237,79 @@ __m128i PS2Runtime::Load128(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr)
      }
  }
  
@@ -4922,7 +4947,7 @@ index e60e0ba..43b257d 100644
  void PS2Runtime::Store8(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr, uint8_t value)
  {
      ps2TraceGuestWrite(rdram, vaddr, 1u, value, 0u, "WRITE8", ctx);
-@@ -2213,6 +2334,7 @@ void PS2Runtime::Store16(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr, uint
+@@ -2213,6 +2339,7 @@ void PS2Runtime::Store16(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr, uint
  void PS2Runtime::Store32(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr, uint32_t value)
  {
      ps2TraceGuestWrite(rdram, vaddr, 4u, value, 0u, "WRITE32", ctx);
@@ -4930,7 +4955,7 @@ index e60e0ba..43b257d 100644
      try
      {
          m_memory.write32(vaddr, value);
-@@ -2227,6 +2349,7 @@ void PS2Runtime::Store32(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr, uint
+@@ -2227,6 +2354,7 @@ void PS2Runtime::Store32(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr, uint
  void PS2Runtime::Store64(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr, uint64_t value)
  {
      ps2TraceGuestWrite(rdram, vaddr, 8u, value, 0u, "WRITE64", ctx);
@@ -4938,7 +4963,7 @@ index e60e0ba..43b257d 100644
      try
      {
          m_memory.write64(vaddr, value);
-@@ -2242,6 +2365,7 @@ void PS2Runtime::Store128(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr, __m
+@@ -2242,6 +2370,7 @@ void PS2Runtime::Store128(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr, __m
      alignas(16) uint64_t _parts[2];
      _mm_storeu_si128(reinterpret_cast<__m128i *>(_parts), value);
      ps2TraceGuestWrite(rdram, vaddr, 16u, _parts[0], _parts[1], "WRITE128", ctx);
@@ -4946,7 +4971,7 @@ index e60e0ba..43b257d 100644
      try
      {
          m_memory.write128(vaddr, value);
-@@ -2470,11 +2594,19 @@ void PS2Runtime::run()
+@@ -2470,11 +2599,19 @@ void PS2Runtime::run()
  
      std::atomic<bool> gameThreadFinished{false};
  
@@ -4969,7 +4994,7 @@ index e60e0ba..43b257d 100644
          {
              auto backend = std::make_unique<GSCpuBackend>();
              backend->SetAsync(true);
-@@ -2483,6 +2615,15 @@ void PS2Runtime::run()
+@@ -2483,6 +2620,15 @@ void PS2Runtime::run()
          }
      }
  
@@ -4985,7 +5010,7 @@ index e60e0ba..43b257d 100644
      std::thread gameThread([&]()
                             {
          ThreadNaming::SetCurrentThreadName("GameThread");
-@@ -2547,6 +2688,9 @@ void PS2Runtime::run()
+@@ -2547,6 +2693,9 @@ void PS2Runtime::run()
          ClearBackground(BLACK);
          const float srcWidth = static_cast<float>(std::max<uint32_t>(1u, presentWidth));
          const float srcHeight = static_cast<float>(std::max<uint32_t>(1u, presentHeight));
@@ -4995,7 +5020,7 @@ index e60e0ba..43b257d 100644
          const float screenWidth = static_cast<float>(GetScreenWidth());
          const float screenHeight = static_cast<float>(GetScreenHeight());
          const float scale = std::min(screenWidth / srcWidth, screenHeight / srcHeight);
-@@ -2559,6 +2703,7 @@ void PS2Runtime::run()
+@@ -2559,6 +2708,7 @@ void PS2Runtime::run()
              dstWidth,
              dstHeight};
          DrawTexturePro(frameTex, srcRect, dstRect, Vector2{0.0f, 0.0f}, 0.0f, WHITE);
@@ -5003,7 +5028,7 @@ index e60e0ba..43b257d 100644
          if (m_debugUiInitialized && m_debugUiDrawCallback)
          {
              m_debugUiDrawCallback(*this, m_debugUiUserData);
-@@ -2578,12 +2723,17 @@ void PS2Runtime::run()
+@@ -2578,12 +2728,17 @@ void PS2Runtime::run()
      {
          gameThread.join();
      }

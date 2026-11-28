@@ -123,6 +123,7 @@ namespace gow2
                     else if (key == "fullscreen") s.fullscreen = toBool(val);
                     else if (key == "vsync") s.vsync = toBool(val);
                     else if (key == "fps_cap") s.fpsCap = std::max(0, std::stoi(val));
+                    else if (key == "frame_gen") s.frameGeneration = parseFrameGeneration(val);
                     else if (key == "renderer") s.renderer = lower(val) == "gpu" ? Renderer::Gpu : Renderer::Software;
                     else if (key == "aspect")
                     {
@@ -164,6 +165,16 @@ namespace gow2
         return true;
     }
 
+    int parseFrameGeneration(const std::string &value)
+    {
+        const std::string l = lower(value);
+        if (l == "max")
+            return 8;
+        if (!l.empty() && (l.front() == '2' || l.front() == '3'))
+            return l.front() - '0';
+        return 1;
+    }
+
     bool saveSettings(const std::filesystem::path &file, const Settings &s)
     {
         std::ofstream out(file, std::ios::trunc);
@@ -182,8 +193,15 @@ namespace gow2
             << "window_height = " << s.windowHeight << "\n"
             << "fullscreen = " << (s.fullscreen ? "true" : "false") << "\n"
             << "vsync = " << (s.vsync ? "true" : "false") << "\n"
-            << "; Host presentation cap. 0 = uncapped. Game logic still runs at the PS2's 50/60 Hz.\n"
+            << "; Pictures per second on screen. 0 = uncapped. With frame generation this is the output rate, up to\n"
+            << "; the monitor's refresh rate (0 = that rate). Game logic still runs at the PS2's 50/60 Hz.\n"
             << "fps_cap = " << s.fpsCap << "\n"
+            << "; Frame generation: off | 2x | 3x | max. Makes in-between pictures so a 30 or 20 fps game moves\n"
+            << "; smoothly at fps_cap. 2x/3x limit the pictures per game frame; max fills fps_cap (e.g. 144).\n"
+            << "; Adds about one game frame of input delay. F4 switches it while playing.\n"
+            << "frame_gen = "
+            << (s.frameGeneration > 3 ? "max" : s.frameGeneration == 3 ? "3x" : s.frameGeneration == 2 ? "2x" : "off")
+            << "\n"
             << "; software | gpu (paraLLEl-GS, in builds that include it)\n"
             << "renderer = " << (s.renderer == Renderer::Gpu ? "gpu" : "software") << "\n"
             << "; original (4:3) | stretch | integer\n"

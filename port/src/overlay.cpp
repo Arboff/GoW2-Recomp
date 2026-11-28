@@ -1,6 +1,7 @@
 #include "overlay.h"
 
 #include "perf_stats.h"
+#include "frame_gen.h"
 
 #include "raylib.h"
 
@@ -190,9 +191,10 @@ namespace gow2::overlay
         const float average = count ? total / static_cast<float>(count) : 0.0f;
 
         std::vector<std::string> lines;
-        lines.push_back(format("FPS %.1f    vblank %.1f/s    window %d fps", g_display.fps, g_display.vblankRate, GetFPS()));
+        lines.push_back(format("Game FPS %.1f    vblank %.1f/s    window %d fps", g_display.fps, g_display.vblankRate, GetFPS()));
         lines.push_back(format("Last %zu frames: avg %.1f ms    worst %.1f ms", count, average, worst));
         lines.push_back(format("Renderer: %s", g_renderer.load(std::memory_order_relaxed)));
+        lines.push_back(framegen::status());
         lines.push_back(format("CPU %.0f%%    %.2f of %u cores", s.cpuPercent, s.coresBusy, s.logicalCores));
         std::string threads = " ";
         for (size_t i = 0; i < std::min<size_t>(s.threads.size(), 4); ++i)

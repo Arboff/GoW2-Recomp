@@ -47,3 +47,6 @@ gs_trace.txt
 vu1_*.txt
 vu1_*.bin
 ramdump_*.bin
+
+# Release packages (scripts/make-release.ps1)
+/dist/

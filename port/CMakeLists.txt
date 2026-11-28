@@ -71,6 +71,7 @@ add_executable(GoW2Recomp
     src/hwwatch.cpp
     src/overlay.cpp
     src/perf_stats.cpp
+    src/frame_gen.cpp
     ${GOW2_GENERATED_SOURCES}
 )
 
@@ -81,7 +82,7 @@ if(WIN32)
 endif()
 
 # 6500+ small generated files: batch them, and precompile the runtime headers.
-set_source_files_properties(src/main.cpp src/input_sdl.cpp src/keyboard_names.cpp src/platform.cpp src/video.cpp src/gow2_overrides.cpp src/profiler.cpp src/hwwatch.cpp src/overlay.cpp src/perf_stats.cpp
+set_source_files_properties(src/main.cpp src/input_sdl.cpp src/keyboard_names.cpp src/platform.cpp src/video.cpp src/gow2_overrides.cpp src/profiler.cpp src/hwwatch.cpp src/overlay.cpp src/perf_stats.cpp src/frame_gen.cpp
     PROPERTIES SKIP_UNITY_BUILD_INCLUSION ON SKIP_PRECOMPILE_HEADERS ON)
 set_target_properties(GoW2Recomp PROPERTIES
     UNITY_BUILD ON

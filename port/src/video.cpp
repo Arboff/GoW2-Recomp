@@ -14,6 +14,7 @@
 // high internal resolution (4K rendering) needs the GPU GS renderer described
 // in docs/ROADMAP.md, and FSR then becomes the final scaling step.
 #include "video.h"
+#include "frame_gen.h"
 #include "input.h"
 #include "overlay.h"
 
@@ -273,9 +274,11 @@ void main() {
         // Alt+Enter / F11 toggle fullscreen.
         if (IsKeyPressed(KEY_F11) || ((IsKeyDown(KEY_LEFT_ALT) || IsKeyDown(KEY_RIGHT_ALT)) && IsKeyPressed(KEY_ENTER)))
             ToggleBorderlessWindowed();
-        // F3: performance monitor.
+        // F3: performance monitor. F4: frame generation off / 2x / 3x.
         if (IsKeyPressed(KEY_F3))
             overlay::toggle();
+        if (IsKeyPressed(KEY_F4))
+            framegen::cycleMultiplier();
 
         // GOW2_SCREENSHOT=<folder>: dump the raw PS2 frame every 5 s (bring-up aid:
         // lets a headless test run show what the game is drawing).
@@ -299,7 +302,7 @@ void main() {
             }
         }
 
-        drawFrame(frame, srcW, srcH);
+        drawFrame(framegen::frameToShow(frame, static_cast<int>(srcW), static_cast<int>(srcH)), srcW, srcH);
         overlay::draw();
         if (shot && s_shotWindow)
         {
@@ -353,6 +356,7 @@ void main() {
 
     void onShutdown(void * /*user*/)
     {
+        framegen::shutdown();
         if (g.upscaled.id != 0)
             UnloadRenderTexture(g.upscaled);
         if (g.shadersReady)

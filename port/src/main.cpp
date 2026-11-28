@@ -9,6 +9,7 @@
 #include "hwwatch.h"
 #include "overlay.h"
 #include "video.h"
+#include "frame_gen.h"
 
 #include "gow2/paths.h"
 #include "gow2/settings.h"
@@ -247,6 +248,17 @@ int main(int argc, char **argv)
         video.targetFps = settings.fpsCap;
         video.onWindowCreated = &gow2::video::onWindowCreated;
         video.present = &gow2::video::present;
+        // GOW2_FPS_CAP and GOW2_FRAMEGEN override [video] fps_cap and frame_gen.
+        if (const char *capOverride = std::getenv("GOW2_FPS_CAP"))
+        {
+            settings.fpsCap = std::max(0, std::atoi(capOverride));
+            video.targetFps = settings.fpsCap;
+        }
+        const char *frameGenOverride = std::getenv("GOW2_FRAMEGEN");
+        gow2::framegen::setFpsCap(settings.fpsCap);
+        gow2::framegen::setMultiplier(frameGenOverride ? gow2::parseFrameGeneration(frameGenOverride)
+                                                       : settings.frameGeneration);
+        video.pacePresent = &gow2::framegen::pacePresent;
         video.onShutdown = &gow2::video::onShutdown;
         ps2x::host::setVideoHooks(video);
 
