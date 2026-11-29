@@ -117,7 +117,7 @@ camera and all animation came out skewed.
 - **Audio and cutscenes**: see the known issues above.
 - **Later, PC enhancements**: higher internal resolution (4K), ultrawide for
   the gameplay camera only (menus and cutscenes stay 4:3), higher frame rates.
-- **USA release** (SCUS-97481): needs its hash and config.
+- **USA release** (SCUS-97481): boots to the main menu; gameplay still needs testing.
 
 ## Test machine
 
@@ -143,7 +143,7 @@ Supported dumps (checked by SHA-256 of the boot executable):
 | Serial     | Region                         | Status     |
 |------------|--------------------------------|------------|
 | SCES-54206 | Europe (En, Fr, De, Es, It, Ru) | bring-up  |
-| SCUS-97481 | USA                            | not yet (hash and config wanted) |
+| SCUS-97481 | USA (disc version 1.01)        | boots to the main menu; gameplay untested |
 
 ## Building from source
 

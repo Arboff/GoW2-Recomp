@@ -1,4 +1,4 @@
-// Game-specific runtime overrides for God of War II (SCES-54206).
+// Game-specific runtime overrides for God of War II (SCES-54206 and SCUS-97481).
 //
 // ps2recomp calls apply() from loadELF() when the ELF name, entry point and
 // CRC32 all match, so these fixes never leak into another build. Boot fixes
@@ -26,7 +26,28 @@
 namespace
 {
     constexpr uint32_t kEntryPoint = 0x00100008u;
-    constexpr uint32_t kElfCrc32 = 0xA772900Au;
+    constexpr uint32_t kElfCrc32Pal = 0xA772900Au;
+    constexpr uint32_t kElfCrc32Usa = 0x6B1BFCE9u;
+
+    // Addresses that differ between the supported executables.
+    struct RegionAddresses
+    {
+        const char *serial;
+        uint32_t gp;
+        uint32_t dpadd, dpsub, dpmul, dpdiv, sin, sqrt, pow, floor, fabs;
+        // Presents a finished frame; called once per game frame by the frame loop (PAL 0x186C00, USA 0x186E08).
+        uint32_t flip;
+        // Sends the next frame's drawing, right after the finished frame was copied into the display buffer
+        // (PAL 0x14E350, USA 0x14E380).
+        uint32_t nextFrameKick;
+    };
+    constexpr RegionAddresses kPal{"SCES-54206", 0x003037F0u,
+                                   0x002C02F8u, 0x002C0350u, 0x002C03B8u, 0x002C0660u, 0x002C2D78u, 0x002C32A0u,
+                                   0x002C2E70u, 0x002C5D58u, 0x002C5D00u, 0x00186A40u, 0x0014DDC8u};
+    constexpr RegionAddresses kUsa{"SCUS-97481", 0x00303DF0u,
+                                   0x002C0968u, 0x002C09C0u, 0x002C0A28u, 0x002C0CD0u, 0x002C33E8u, 0x002C3910u,
+                                   0x002C34E0u, 0x002C63C8u, 0x002C6370u, 0x00186C48u, 0x0014DDF8u};
+    const RegionAddresses *g_region = &kPal;
 
     // --- GOW2_TRACE_FN=0x17EBE8,0x2A7AF8 --------------------------------------
     // Bring-up aid: wraps guest functions so every call (direct or through a
@@ -154,7 +175,7 @@ namespace
         R5900Context *ctx = &context;
         SET_GPR_U64(ctx, 4, a0);
         SET_GPR_U64(ctx, 5, a1);
-        SET_GPR_U64(ctx, 28, 0x003037F0u); // $gp
+        SET_GPR_U64(ctx, 28, g_region->gp); // $gp
         SET_GPR_U64(ctx, 29, 0x01F00000u); // $sp: free RAM while the game has not started
         SET_GPR_U64(ctx, 31, 0x00100000u); // $ra: any address outside the callee
         ctx->pc = address;
@@ -173,16 +194,17 @@ namespace
             double (*reference)(double, double);
             double lo, hi, lo2, hi2;
         };
-        static const Case cases[] = {
-            {"dpadd", 0x002C02F8u, [](double a, double b) { return a + b; }, -1000, 1000, -1000, 1000},
-            {"dpsub", 0x002C0350u, [](double a, double b) { return a - b; }, -1000, 1000, -1000, 1000},
-            {"dpmul", 0x002C03B8u, [](double a, double b) { return a * b; }, -1000, 1000, -1000, 1000},
-            {"dpdiv", 0x002C0660u, [](double a, double b) { return a / b; }, -1000, 1000, 0.001, 1000},
-            {"sin", 0x002C2D78u, [](double a, double) { return std::sin(a); }, -50, 50, 0, 0},
-            {"sqrt", 0x002C32A0u, [](double a, double) { return std::sqrt(a); }, 0, 100000, 0, 0},
-            {"pow", 0x002C2E70u, [](double a, double b) { return std::pow(a, b); }, 0.001, 100, -4, 4},
-            {"floor", 0x002C5D58u, [](double a, double) { return std::floor(a); }, -100000, 100000, 0, 0},
-            {"fabs", 0x002C5D00u, [](double a, double) { return std::fabs(a); }, -1000, 1000, 0, 0},
+        const RegionAddresses &r = *g_region;
+        const Case cases[] = {
+            {"dpadd", r.dpadd, [](double a, double b) { return a + b; }, -1000, 1000, -1000, 1000},
+            {"dpsub", r.dpsub, [](double a, double b) { return a - b; }, -1000, 1000, -1000, 1000},
+            {"dpmul", r.dpmul, [](double a, double b) { return a * b; }, -1000, 1000, -1000, 1000},
+            {"dpdiv", r.dpdiv, [](double a, double b) { return a / b; }, -1000, 1000, 0.001, 1000},
+            {"sin", r.sin, [](double a, double) { return std::sin(a); }, -50, 50, 0, 0},
+            {"sqrt", r.sqrt, [](double a, double) { return std::sqrt(a); }, 0, 100000, 0, 0},
+            {"pow", r.pow, [](double a, double b) { return std::pow(a, b); }, 0.001, 100, -4, 4},
+            {"floor", r.floor, [](double a, double) { return std::floor(a); }, -100000, 100000, 0, 0},
+            {"fabs", r.fabs, [](double a, double) { return std::fabs(a); }, -1000, 1000, 0, 0},
         };
         uint64_t state = 0x9E3779B97F4A7C15ull;
         auto random = [&state](double lo, double hi) {
@@ -219,9 +241,7 @@ namespace
         }
     }
 
-    // 0x186A40 presents a finished frame (called once per game frame by the frame loop at 0x186C00):
-    // the performance monitor counts the game's real frame rate there.
-    constexpr uint32_t kFlipFunction = 0x00186A40u;
+    // The flip function presents a finished frame: the performance monitor counts the game's real frame rate there.
     PS2Runtime::RecompiledFunction g_flipOriginal = nullptr;
 
     void countedFlip(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
@@ -232,15 +252,14 @@ namespace
 
     void installFrameCounter(PS2Runtime &runtime)
     {
-        g_flipOriginal = runtime.lookupFunction(kFlipFunction);
+        g_flipOriginal = runtime.lookupFunction(g_region->flip);
         if (g_flipOriginal)
-            runtime.registerFunction(kFlipFunction, &countedFlip);
+            runtime.registerFunction(g_region->flip, &countedFlip);
     }
 
-    // 0x14DDC8 sends the next frame's drawing. By then 0x14E350 has copied the finished frame into the display
+    // PAL 0x14DDC8 sends the next frame's drawing. By then 0x14E350 has copied the finished frame into the display
     // buffer (the address in DISPFB never changes) and waited for it, so a new picture is up: frame generation
     // paces itself on this.
-    constexpr uint32_t kNextFrameKickFunction = 0x0014DDC8u;
     PS2Runtime::RecompiledFunction g_nextFrameKickOriginal = nullptr;
 
     void signalledNextFrameKick(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
@@ -251,14 +270,15 @@ namespace
 
     void installFrameSignal(PS2Runtime &runtime)
     {
-        g_nextFrameKickOriginal = runtime.lookupFunction(kNextFrameKickFunction);
+        g_nextFrameKickOriginal = runtime.lookupFunction(g_region->nextFrameKick);
         if (g_nextFrameKickOriginal)
-            runtime.registerFunction(kNextFrameKickFunction, &signalledNextFrameKick);
+            runtime.registerFunction(g_region->nextFrameKick, &signalledNextFrameKick);
     }
 
-    void applyGow2Pal(PS2Runtime &runtime)
+    void applyGow2(PS2Runtime &runtime, const RegionAddresses &region)
     {
-        std::cout << "[gow2] SCES-54206 overrides active" << std::endl;
+        g_region = &region;
+        std::cout << "[gow2] " << region.serial << " overrides active" << std::endl;
         runMathTest(runtime);
         installFrameCounter(runtime);
         installFrameSignal(runtime);
@@ -266,7 +286,14 @@ namespace
     }
 }
 
-PS2_REGISTER_GAME_OVERRIDE("God of War II (SCES-54206)", "SCES_542.06", kEntryPoint, kElfCrc32, &applyGow2Pal)
+namespace
+{
+    void applyGow2Pal(PS2Runtime &runtime) { applyGow2(runtime, kPal); }
+    void applyGow2Usa(PS2Runtime &runtime) { applyGow2(runtime, kUsa); }
+}
+
+PS2_REGISTER_GAME_OVERRIDE("God of War II (SCES-54206)", "SCES_542.06", kEntryPoint, kElfCrc32Pal, &applyGow2Pal)
+PS2_REGISTER_GAME_OVERRIDE("God of War II (SCUS-97481)", "SCUS_974.81", kEntryPoint, kElfCrc32Usa, &applyGow2Usa)
 
 bool gow2::hwwatch::guestRegisters(uint32_t (&out)[7])
 {

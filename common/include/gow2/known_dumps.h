@@ -25,8 +25,10 @@ namespace gow2
         KnownDump{"SCES-54206", "SCES_542.06", "Europe (En,Fr,De,Es,It,Ru)",
                   "eb224cb4e8c1286c7af70366d272ce8dfc3b1d31cefd31537f4d9f8ce9e898ed",
                   "gow2_sces54206", true},
-        // NTSC-U (SCUS-97481) is the most common dump; add its hash once someone
-        // with the disc verifies it. Addresses in the config will differ.
+        // NTSC-U, disc version 1.01 (SYSTEM.CNF "VER = 1.01"), 2,125,688-byte ELF.
+        KnownDump{"SCUS-97481", "SCUS_974.81", "USA",
+                  "fd403603be46dea70d130695820d28b3f31de6d7e48484a5f006398a605f7dd6",
+                  "gow2_scus97481", true},
     };
 
     inline const KnownDump *findDumpBySha256(std::string_view hex)

@@ -1,0 +1,15 @@
+diff --git a/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp b/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp
+index 9ddf6db..1afdd0e 100644
+--- a/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp
++++ b/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp
+@@ -310,6 +310,10 @@ void EeScheduler::run()
+         {
+             m_insideInterrupt = !running->invocations.empty() && running->invocations.back().kind == GuestInvocationKind::Interrupt;
+             m_guestExecuting.store(true, std::memory_order_release);
++            // Keep COP0 Count moving. A guest loop that waits on it without leaving its function returns here
++            // at every checkpoint and resumes with a fresh value (God of War II NTSC-U times its loader poll
++            // at 0x18CF70 this way and never left it while Count stood still).
++            context.cop0_count = static_cast<uint32_t>(m_eeCycle);
+             function(m_rdram, &context, &m_runtime);
+             m_guestExecuting.store(false, std::memory_order_release);
+             m_insideInterrupt = false;

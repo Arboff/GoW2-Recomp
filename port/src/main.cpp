@@ -148,7 +148,7 @@ namespace
                     {
                         uint32_t w = 0;
                         std::memcpy(&w, ram + sp + off, 4);
-                        if (w < 0x00100008u || w >= 0x002D70A4u || (w & 3u))
+                        if (w < 0x00100008u || w >= 0x002D7780u || (w & 3u))
                             continue;
                         uint32_t prev = 0;
                         std::memcpy(&prev, ram + (w - 8u), 4); // JAL sits before its delay slot

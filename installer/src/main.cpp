@@ -223,6 +223,12 @@ int main(int argc, char **argv)
     const std::string configName = dump ? std::string(dump->configName) : "gow2_sces54206";
     const fs::path templateFile = exeDir(argv[0]) / "config" / (configName + ".toml.in");
     const fs::path recompToml = outDir / "recomp" / (configName + ".toml");
+    // The build uses the one config it finds here: drop the one left by a disc of another region.
+    std::error_code ignored;
+    if (fs::is_directory(recompToml.parent_path(), ignored))
+        for (const auto &entry : fs::directory_iterator(recompToml.parent_path(), ignored))
+            if (entry.path().extension() == ".toml" && entry.path() != recompToml)
+                fs::remove(entry.path(), ignored);
     if (writeRecompConfig(templateFile, recompToml, gameDir / *bootElf, outDir / "generated"))
         std::cout << "      " << gow2::toUtf8(recompToml) << "\n";
     else
